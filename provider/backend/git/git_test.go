@@ -215,46 +215,53 @@ func TestListNoPrefix(t *testing.T) {
 // not-reserved without error after its push is rejected non-fast-forward.
 func TestConcurrentReserveOneWinner(t *testing.T) {
 	ctx := context.Background()
-	url := bareRepo(t)
 
-	const n = 6
-	var wg sync.WaitGroup
-	results := make([]bool, n)
-	errs := make([]error, n)
-	start := make(chan struct{})
-	for i := 0; i < n; i++ {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			s := newStore(t, url, Config{Prefix: "clusters"})
-			<-start
-			results[i], errs[i] = s.Reserve(ctx, "shared")
-		}(i)
-	}
-	close(start)
-	wg.Wait()
+	// Several rounds, each a fresh remote, so a single lucky schedule cannot pass
+	// the test by accident: concurrent Reserve of one name must yield exactly one
+	// winner every time.
+	const rounds = 10
+	for round := 0; round < rounds; round++ {
+		url := bareRepo(t)
 
-	winners := 0
-	for i := 0; i < n; i++ {
-		if errs[i] != nil {
-			t.Errorf("store %d: Reserve error = %v", i, errs[i])
+		const n = 6
+		var wg sync.WaitGroup
+		results := make([]bool, n)
+		errs := make([]error, n)
+		start := make(chan struct{})
+		for i := 0; i < n; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				s := newStore(t, url, Config{Prefix: "clusters"})
+				<-start
+				results[i], errs[i] = s.Reserve(ctx, "shared")
+			}(i)
 		}
-		if results[i] {
-			winners++
-		}
-	}
-	if winners != 1 {
-		t.Fatalf("got %d winners, want exactly 1", winners)
-	}
+		close(start)
+		wg.Wait()
 
-	// The winner's claim is the only record, and it is readable.
-	verify := newStore(t, url, Config{Prefix: "clusters"})
-	names, err := verify.List(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Join(names, ",") != "shared" {
-		t.Errorf("List after contention = %v, want [shared]", names)
+		winners := 0
+		for i := 0; i < n; i++ {
+			if errs[i] != nil {
+				t.Errorf("round %d store %d: Reserve error = %v", round, i, errs[i])
+			}
+			if results[i] {
+				winners++
+			}
+		}
+		if winners != 1 {
+			t.Fatalf("round %d: got %d winners, want exactly 1", round, winners)
+		}
+
+		// The winner's claim is the only record, and it is readable.
+		verify := newStore(t, url, Config{Prefix: "clusters"})
+		names, err := verify.List(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Join(names, ",") != "shared" {
+			t.Errorf("round %d: List after contention = %v, want [shared]", round, names)
+		}
 	}
 }
 

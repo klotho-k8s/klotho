@@ -80,6 +80,16 @@ and retries, bounded. On retry it re-checks existence, so a writer that lost the
 race to the **same** name sees it taken and returns not-reserved; a writer that
 merely collided on an **unrelated** name re-commits and pushes again.
 
+Each reservation commit carries a per-attempt nonce in its message. The record
+itself is an identical, name-only claim for every caller, so without the nonce
+two concurrent reservers of the same name would build byte-identical commits
+with the same SHA — Git would treat each push as already-up-to-date and report
+*both* a winner. The nonce makes every attempt a distinct object, so exactly one
+wins the ref and the rest are rejected and retry. Pushes to one remote are also
+serialised within the process, so several `Store` values sharing a remote (and
+a local bare repo, whose `git-receive-pack` is not built for concurrent writers)
+do not thrash; cross-process races are left to the remote's own ref update.
+
 This is weaker than the conditional writes the `s3` and `gcs` backends use:
 
 - **It is only as atomic as the remote's ref update.** "First push to land wins"
