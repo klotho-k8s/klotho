@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"regexp"
 	"sort"
 	"strings"
@@ -144,10 +145,18 @@ func New(ctx context.Context, cfg Config, sealer Sealer, opts ...Option) (*Store
 // when one is configured, otherwise Application Default Credentials. The
 // STORAGE_EMULATOR_HOST environment variable is honoured by the SDK, so an
 // emulator such as fake-gcs-server needs no endpoint field here.
+//
+// A configured credentials file is read here and passed as JSON rather than by
+// path (option.WithCredentialsFile is deprecated): klotho resolves the path,
+// never the SDK, and the key bytes never travel through configuration.
 func newClient(ctx context.Context, cfg Config) (api, error) {
 	var clientOpts []option.ClientOption
 	if cfg.CredentialsFile != "" {
-		clientOpts = append(clientOpts, option.WithCredentialsFile(cfg.CredentialsFile))
+		data, err := os.ReadFile(cfg.CredentialsFile)
+		if err != nil {
+			return nil, fmt.Errorf("gcs backend: read credentials file: %w", err)
+		}
+		clientOpts = append(clientOpts, option.WithCredentialsJSON(data))
 	}
 	c, err := storage.NewClient(ctx, clientOpts...)
 	if err != nil {
