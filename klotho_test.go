@@ -536,6 +536,103 @@ func TestDeleteWatch(t *testing.T) {
 	}
 }
 
+// stepClock returns a clock whose every call advances by step, so a test can
+// drive time-based logic deterministically without sleeping.
+func stepClock(start time.Time, step time.Duration) func() time.Time {
+	t := start
+	return func() time.Time {
+		t = t.Add(step)
+		return t
+	}
+}
+
+func countPrefix(calls []string, prefix string) int {
+	n := 0
+	for _, c := range calls {
+		if strings.HasPrefix(c, prefix) {
+			n++
+		}
+	}
+	return n
+}
+
+// TestDeleteWatchEarlySweepWhenAPIGone covers the self-hosted single-node case:
+// deleting the Cluster tears down the only node running Cluster API, so the
+// infrastructure never drains on its own. The watch must notice the sustained
+// API outage and sweep in seconds instead of waiting out the full timeout.
+func TestDeleteWatchEarlySweepWhenAPIGone(t *testing.T) {
+	h := newHarness(t)
+	if _, err := Create(t.Context(), h.deps, request()); err != nil {
+		t.Fatal(err)
+	}
+	// Plan never drains: the stuck Cluster finalizer leaves the node in place.
+	h.infra.planSeq = nil
+	// The workload API is gone for good once the Cluster delete starts.
+	h.kube.readyAfter = 1 << 30
+	// A clock that advances 11s per read: past the 30s grace in a few polls,
+	// but nowhere near the 20m watch timeout.
+	h.deps.Now = stepClock(time.Unix(0, 0).UTC(), 11*time.Second)
+	if err := Delete(t.Context(), h.deps, "demo", DeleteOptions{Graceful: true}); err != nil {
+		t.Fatal(err)
+	}
+	// Clean to zero, same as a normal watched delete.
+	assertOrder(t, h.rec.list(),
+		"kube.ConnectAdmin demo",
+		"kube.Delete Cluster demo",
+		"infra.Teardown",
+		"store.Delete demo",
+	)
+	if h.store.state("demo") != nil {
+		t.Fatal("record not removed after early-sweep delete")
+	}
+	// The early trigger means only a handful of polls, not the ~55 a 20m
+	// timeout at an 11s-per-read clock would take. (Create probes the API too,
+	// so count only the delete-path Plan calls after the Cluster delete.)
+	calls := h.rec.list()
+	after := calls
+	for i, c := range calls {
+		if strings.HasPrefix(c, "kube.Delete Cluster") {
+			after = calls[i:]
+			break
+		}
+	}
+	if n := countPrefix(after, "infra.Plan"); n > 8 {
+		t.Fatalf("watch did not sweep early: %d infra.Plan calls after Cluster delete (expected a handful)", n)
+	}
+}
+
+// TestDeleteWatchIgnoresAPIBlip proves the early-sweep trigger is conservative:
+// a transient readiness blip during an otherwise healthy delete must NOT short
+// out the watch. The delete drains normally once the API recovers.
+func TestDeleteWatchIgnoresAPIBlip(t *testing.T) {
+	h := newHarness(t)
+	if _, err := Create(t.Context(), h.deps, request()); err != nil {
+		t.Fatal(err)
+	}
+	// Initial Plan consumes [0]; the watch then sees 1, 1, 0 and drains.
+	h.infra.planSeq = []int{1, 1, 1, 0}
+	// One failed probe (a blip) on the watch's first poll, then reachable.
+	h.kube.readyAfter = 1
+	if err := Delete(t.Context(), h.deps, "demo", DeleteOptions{Graceful: true}); err != nil {
+		t.Fatal(err)
+	}
+	assertOrder(t, h.rec.list(),
+		"kube.Delete Cluster demo",
+		"infra.Teardown",
+		"store.Delete demo",
+	)
+	if h.store.state("demo") != nil {
+		t.Fatal("record not removed after watched delete")
+	}
+	// The watch kept going after the blip and ran all the way to a drained plan
+	// instead of sweeping early: 1 initial Plan + 3 watch polls (1,1,0) + 1
+	// sweep = 5. An early sweep on the blip would have stopped at the first
+	// non-empty poll with fewer calls.
+	if n := countPrefix(h.rec.list(), "infra.Plan"); n != 5 {
+		t.Fatalf("expected the watch to drain normally (5 Plan calls: 1 initial + 3 watch + 1 sweep), got %d", n)
+	}
+}
+
 func TestDeleteFireAndForget(t *testing.T) {
 	h := newHarness(t)
 	if _, err := Create(t.Context(), h.deps, request()); err != nil {

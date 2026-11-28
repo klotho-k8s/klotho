@@ -181,6 +181,10 @@ func (r *CLIRuntime) Inspect(ctx context.Context, name string) (Container, bool,
 				IPAddress string `json:"IPAddress"`
 			} `json:"Networks"`
 		} `json:"NetworkSettings"`
+		Mounts []struct {
+			Type string `json:"Type"`
+			Name string `json:"Name"`
+		} `json:"Mounts"`
 	}
 	if err := json.Unmarshal([]byte(out), &raw); err != nil || len(raw) == 0 {
 		return Container{}, false, fmt.Errorf("parsing inspect of %s: %w", name, err)
@@ -198,6 +202,14 @@ func (r *CLIRuntime) Inspect(ctx context.Context, name string) (Container, bool,
 			break
 		}
 	}
+	// Collect the named/anonymous volumes mounted into the container so the
+	// teardown can remove them; bind mounts (Type "bind", e.g. the host runtime
+	// socket) carry no volume Name and are skipped.
+	for _, m := range raw[0].Mounts {
+		if m.Type == "volume" && m.Name != "" {
+			c.Volumes = append(c.Volumes, m.Name)
+		}
+	}
 	return c, true, nil
 }
 
@@ -205,6 +217,26 @@ func (r *CLIRuntime) Inspect(ctx context.Context, name string) (Container, bool,
 func (r *CLIRuntime) Remove(ctx context.Context, name string) error {
 	_, err := r.run(ctx, nil, "rm", "--force", "--volumes", name)
 	if err != nil && strings.Contains(err.Error(), "No such container") {
+		return nil
+	}
+	return err
+}
+
+// RemoveVolume implements Runtime. It uses a non-forcing `volume rm`, so a
+// volume still attached to another (out-of-cluster) container is refused and
+// left in place rather than destroyed. A missing or in-use volume is tolerated.
+func (r *CLIRuntime) RemoveVolume(ctx context.Context, name string) error {
+	if name == "" {
+		return nil
+	}
+	_, err := r.run(ctx, nil, "volume", "rm", name)
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "No such volume") || strings.Contains(msg, "not found") ||
+		strings.Contains(msg, "no such volume") || strings.Contains(msg, "in use") ||
+		strings.Contains(msg, "being used") {
 		return nil
 	}
 	return err
