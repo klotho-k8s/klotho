@@ -20,6 +20,7 @@ import (
 	"github.com/klotho-k8s/klotho/provider/backend"
 	filebackend "github.com/klotho-k8s/klotho/provider/backend/file"
 	gcsbackend "github.com/klotho-k8s/klotho/provider/backend/gcs"
+	k8ssecretbackend "github.com/klotho-k8s/klotho/provider/backend/k8ssecret"
 	proxmoxbackend "github.com/klotho-k8s/klotho/provider/backend/proxmox"
 	s3backend "github.com/klotho-k8s/klotho/provider/backend/s3"
 	"github.com/klotho-k8s/klotho/provider/controlplane"
@@ -183,6 +184,17 @@ func newApp(c *cli.Command) (*app, error) {
 			Bucket:          g.Bucket,
 			Prefix:          g.Prefix,
 			CredentialsFile: g.CredentialsFile,
+		}, codec)
+		if err != nil {
+			return nil, err
+		}
+		a.store = store
+	case config.BackendKubernetes:
+		k := cfg.Kubernetes
+		store, err := k8ssecretbackend.New(context.Background(), k8ssecretbackend.Config{
+			Kubeconfig: config.Expand(k.Kubeconfig),
+			Context:    k.Context,
+			Namespace:  k.Namespace,
 		}, codec)
 		if err != nil {
 			return nil, err
