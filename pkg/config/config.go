@@ -24,6 +24,7 @@
 //	CONSUL_HTTP_TOKEN           consul.token (environment only)
 //	KLOTHO_DYNAMODB_ACCESS_KEY_ID     dynamodb backend access key (environment only)
 //	KLOTHO_DYNAMODB_SECRET_ACCESS_KEY dynamodb backend secret key (environment only)
+//	KLOTHO_SQL_DSN              sql backend DSN (environment only; or DATABASE_URL)
 //
 // klotho never writes the Proxmox secret, the S3 keys, the Azure storage
 // credentials, the Consul token or the DynamoDB keys back to disk, and none of
@@ -39,6 +40,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -86,7 +88,14 @@ const (
 	// credential chain applies. They are never accepted from the config file.
 	EnvDynamoDBAccessKeyID = "KLOTHO_DYNAMODB_ACCESS_KEY_ID"
 	EnvDynamoDBSecretKey   = "KLOTHO_DYNAMODB_SECRET_ACCESS_KEY"
-	EnvLinodeToken         = "LINODE_TOKEN"
+	// EnvSQLDSN is the default environment variable the sql (postgres) state
+	// backend reads its connection string from; sql.dsnEnv overrides which
+	// variable is read. klotho never accepts the DSN from the config file.
+	EnvSQLDSN = "KLOTHO_SQL_DSN"
+	// EnvDatabaseURL is the conventional fallback the sql backend reads when
+	// the configured (or default) DSN variable is unset.
+	EnvDatabaseURL = "DATABASE_URL"
+	EnvLinodeToken = "LINODE_TOKEN"
 	// EnvDOToken is the DigitalOcean API token; it sets digitalocean.token when
 	// that is unset. klotho never writes it back to disk.
 	EnvDOToken = "DIGITALOCEAN_TOKEN"
@@ -241,6 +250,9 @@ const (
 	BackendConsul        = "consul"
 	BackendDynamoDB      = "dynamodb"
 	BackendSecretManager = "secret-manager"
+	BackendPostgres      = "postgres"
+	// BackendSQL is an accepted alias for BackendPostgres.
+	BackendSQL = "sql"
 )
 
 // Secret-manager driver provider names.
@@ -297,6 +309,9 @@ type Config struct {
 	// SecretManagerBackend configures the secret-manager state backend. It is
 	// used only when the effective backend is "secret-manager".
 	SecretManagerBackend SecretManagerBackend `json:"secretManager,omitempty"`
+	// SQLBackend configures the postgres (sql) state backend. It is used only
+	// when the effective backend is "postgres" (or its alias "sql").
+	SQLBackend SQLBackend `json:"sql,omitempty"`
 	// SSHAuthorizedKeys are installed for the bootstrap node's default user.
 	SSHAuthorizedKeys []string     `json:"sshAuthorizedKeys,omitempty"`
 	Encryption        Encryption   `json:"encryption,omitempty"`
@@ -1445,6 +1460,49 @@ func (s SecretManagerBackend) problems() []string {
 	return problems
 }
 
+// sqlIdentPattern is the shape a schema or table name must have. Identifiers
+// cannot be passed as query parameters, so the backend interpolates them into
+// the SQL; restricting them here (and the backend double-quoting them) keeps
+// that safe.
+var sqlIdentPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// SQLBackend configures the postgres (sql) state backend. The backend stores
+// each cluster's already-sealed state record as one row; it never holds a
+// plaintext state. The connection string is read only from the environment
+// (see DSNEnv), never from the config file, because it may embed a password.
+type SQLBackend struct {
+	// DSNEnv names the environment variable the connection string is read from.
+	// Empty means EnvSQLDSN, then EnvDatabaseURL.
+	DSNEnv string `json:"dsnEnv,omitempty"`
+	// Schema qualifies the table, e.g. "klotho". Empty uses the connection's
+	// default search path.
+	Schema string `json:"schema,omitempty"`
+	// Table is the table cluster records live in. Empty means klotho_state.
+	Table string `json:"table,omitempty"`
+	// DSN is the resolved connection string. It comes only from the environment
+	// (DSNEnv) and is never accepted from or written to the config file.
+	DSN string `json:"-"`
+}
+
+// problems lists what is wrong with a SQL backend section.
+func (s SQLBackend) problems() []string {
+	var problems []string
+	if s.DSN == "" {
+		env := s.DSNEnv
+		if env == "" {
+			env = EnvSQLDSN + " or " + EnvDatabaseURL
+		}
+		problems = append(problems, fmt.Sprintf("sql backend DSN is required: set %s (never put it in the config file)", env))
+	}
+	if s.Schema != "" && !sqlIdentPattern.MatchString(s.Schema) {
+		problems = append(problems, fmt.Sprintf("sql.schema %q must be a plain SQL identifier", s.Schema))
+	}
+	if s.Table != "" && !sqlIdentPattern.MatchString(s.Table) {
+		problems = append(problems, fmt.Sprintf("sql.table %q must be a plain SQL identifier", s.Table))
+	}
+	return problems
+}
+
 // CAPI configures the Cluster API core, bootstrap and control plane
 // providers the operator installs, and the bootstrap node's add-ons.
 type CAPI struct {
@@ -2001,6 +2059,20 @@ func (c *Config) applyEnv() error {
 	if v, ok := os.LookupEnv(EnvConsulToken); ok && v != "" {
 		c.ConsulBackend.Token = v
 	}
+	// The sql backend's DSN comes only from the environment: the variable named
+	// by sql.dsnEnv, else KLOTHO_SQL_DSN, else DATABASE_URL. It is never read
+	// from or written to the config file.
+	if c.SQLBackend.DSN == "" {
+		for _, env := range []string{c.SQLBackend.DSNEnv, EnvSQLDSN, EnvDatabaseURL} {
+			if env == "" {
+				continue
+			}
+			if v, ok := os.LookupEnv(env); ok && v != "" {
+				c.SQLBackend.DSN = v
+				break
+			}
+		}
+	}
 	if c.OpenStack.Cloud == "" {
 		// OS_CLOUD is the standard OpenStack environment selector for a clouds.yaml
 		// entry.
@@ -2149,8 +2221,10 @@ func (c *Config) Validate() error {
 		problems = append(problems, c.DynamoDBBackend.problems()...)
 	case BackendSecretManager:
 		problems = append(problems, c.SecretManagerBackend.problems()...)
+	case BackendPostgres, BackendSQL:
+		problems = append(problems, c.SQLBackend.problems()...)
 	default:
-		problems = append(problems, fmt.Sprintf("backend %q is not one of %s, %s, %s, %s, %s, %s, %s, %s, %s, %s", c.Backend, BackendProxmox, BackendFile, BackendS3, BackendGCS, BackendKubernetes, BackendVault, BackendAzureBlob, BackendConsul, BackendDynamoDB, BackendSecretManager))
+		problems = append(problems, fmt.Sprintf("backend %q is not one of %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s", c.Backend, BackendProxmox, BackendFile, BackendS3, BackendGCS, BackendKubernetes, BackendVault, BackendAzureBlob, BackendConsul, BackendDynamoDB, BackendSecretManager, BackendPostgres))
 	}
 	switch c.Payload.Kind {
 	case "":
@@ -2362,7 +2436,7 @@ func Init(identityFile string) (publicKey string, err error) {
 // Skeleton is the commented configuration file "klotho init" writes when
 // none exists.
 const Skeleton = `# klotho configuration. Every field is optional; see "klotho --help".
-# backend: proxmox            # or file, s3, gcs, kubernetes, vault, azureblob, consul; default: proxmox when proxmox.url is set
+# backend: proxmox            # or file, s3, gcs, kubernetes, vault, azureblob, consul, postgres; default: proxmox when proxmox.url is set
 # stateDir: ~/.local/state/klotho
 # s3:                        # state backend; used only when backend: s3
 #   endpoint: http://minio.example:9000   # omit for AWS S3
@@ -2382,6 +2456,11 @@ const Skeleton = `# klotho configuration. Every field is optional; see "klotho -
 #   prefix: klotho/clusters
 #   # datacenter: dc1         # optional; omit for the agent's own
 #   # token: set CONSUL_HTTP_TOKEN instead of storing it here
+# sql:                        # postgres state backend; used only when backend: postgres
+#   # dsnEnv: KLOTHO_SQL_DSN  # env var holding the DSN; default KLOTHO_SQL_DSN then DATABASE_URL
+#   schema: klotho            # optional; default search path when empty
+#   table: klotho_state       # optional; this is the default
+#   # the DSN is read only from the environment, never from this file
 # encryption:
 #   identityFile: ~/.config/klotho/identity.txt
 #   recipients: []           # default: the identity file's public keys
