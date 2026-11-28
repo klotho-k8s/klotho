@@ -20,10 +20,12 @@
 //	KLOTHO_S3_SECRET_ACCESS_KEY payload.s3 secret key (environment only)
 //	KLOTHO_AZURE_STORAGE_CONNECTION_STRING azureblob backend connection string (environment only)
 //	KLOTHO_AZURE_STORAGE_ACCOUNT_KEY       azureblob backend account key (environment only)
+//	CONSUL_HTTP_ADDR            consul.address (when unset)
+//	CONSUL_HTTP_TOKEN           consul.token (environment only)
 //
-// klotho never writes the Proxmox secret, the S3 keys or the Azure storage
-// credentials back to disk, and none of those secrets are accepted from the
-// file at all.
+// klotho never writes the Proxmox secret, the S3 keys, the Azure storage
+// credentials or the Consul token back to disk, and none of those secrets are
+// accepted from the file at all.
 package config
 
 import (
@@ -72,7 +74,12 @@ const (
 	// accepted from or written to the config file.
 	EnvAzureStorageConnString = "KLOTHO_AZURE_STORAGE_CONNECTION_STRING"
 	EnvAzureStorageKey        = "KLOTHO_AZURE_STORAGE_ACCOUNT_KEY"
-	EnvLinodeToken            = "LINODE_TOKEN"
+	// EnvConsulAddr and EnvConsulToken are the standard Consul environment
+	// variables. The address sets consul.address when unset; the token sets
+	// consul.token (never read from or written to the config file).
+	EnvConsulAddr  = "CONSUL_HTTP_ADDR"
+	EnvConsulToken = "CONSUL_HTTP_TOKEN"
+	EnvLinodeToken = "LINODE_TOKEN"
 	// EnvDOToken is the DigitalOcean API token; it sets digitalocean.token when
 	// that is unset. klotho never writes it back to disk.
 	EnvDOToken = "DIGITALOCEAN_TOKEN"
@@ -224,6 +231,7 @@ const (
 	BackendKubernetes = "kubernetes"
 	BackendVault      = "vault"
 	BackendAzureBlob  = "azureblob"
+	BackendConsul     = "consul"
 )
 
 // Payload host kinds.
@@ -237,11 +245,11 @@ const DefaultPresignTTL = time.Hour
 
 // Config is the merged configuration.
 type Config struct {
-	// Backend is "proxmox", "file", "s3", "gcs", "kubernetes", "vault" or
-	// "azureblob". Empty means the infrastructure provider's native store when
-	// it has one and is configured, else file; see EffectiveBackend. "s3",
-	// "gcs", "kubernetes", "vault" and "azureblob" are never inferred and must
-	// be set explicitly.
+	// Backend is "proxmox", "file", "s3", "gcs", "kubernetes", "vault",
+	// "azureblob" or "consul". Empty means the infrastructure provider's native
+	// store when it has one and is configured, else file; see EffectiveBackend.
+	// "s3", "gcs", "kubernetes", "vault", "azureblob" and "consul" are never
+	// inferred and must be set explicitly.
 	Backend string `json:"backend,omitempty"`
 	// Payload configures the host that serves files too large for a
 	// provider's user-data channel. Unset means none.
@@ -263,6 +271,9 @@ type Config struct {
 	// AzureBlob configures the azureblob state backend. It is used only when
 	// the effective backend is "azureblob".
 	AzureBlob AzureBlobBackend `json:"azureblob,omitempty"`
+	// ConsulBackend configures the consul state backend. It is used only when
+	// the effective backend is "consul".
+	ConsulBackend ConsulBackend `json:"consul,omitempty"`
 	// SSHAuthorizedKeys are installed for the bootstrap node's default user.
 	SSHAuthorizedKeys []string     `json:"sshAuthorizedKeys,omitempty"`
 	Encryption        Encryption   `json:"encryption,omitempty"`
@@ -1297,6 +1308,36 @@ func (a AzureBlobBackend) problems() []string {
 	return problems
 }
 
+// ConsulBackend configures the consul state backend on the Consul KV store. The
+// backend stores each cluster's already-sealed state record under one key; it
+// never holds a plaintext state or a usable credential.
+type ConsulBackend struct {
+	// Address is the Consul HTTP API address, a host:port or an http(s):// URL.
+	// Empty uses the standard Consul environment: CONSUL_HTTP_ADDR, then the
+	// local agent at 127.0.0.1:8500.
+	Address string `json:"address,omitempty"`
+	// Prefix is a key prefix below which every record is stored.
+	Prefix string `json:"prefix,omitempty"`
+	// Datacenter targets a specific Consul datacenter; empty uses the agent's own.
+	Datacenter string `json:"datacenter,omitempty"`
+	// Token is the ACL token. It comes only from the environment
+	// (CONSUL_HTTP_TOKEN), is never accepted from or written to the config file,
+	// and authenticates every request.
+	Token string `json:"-"`
+}
+
+// problems lists what is wrong with a Consul backend section.
+func (c ConsulBackend) problems() []string {
+	var problems []string
+	if c.Address != "" && strings.Contains(c.Address, "://") {
+		u, err := url.Parse(c.Address)
+		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+			problems = append(problems, fmt.Sprintf("consul.address %q must be a host:port or an http(s) URL", c.Address))
+		}
+	}
+	return problems
+}
+
 // CAPI configures the Cluster API core, bootstrap and control plane
 // providers the operator installs, and the bootstrap node's add-ons.
 type CAPI struct {
@@ -1839,6 +1880,14 @@ func (c *Config) applyEnv() error {
 			c.GCSBackend.CredentialsFile = v
 		}
 	}
+	if c.ConsulBackend.Address == "" {
+		if v, ok := os.LookupEnv(EnvConsulAddr); ok && v != "" {
+			c.ConsulBackend.Address = v
+		}
+	}
+	if v, ok := os.LookupEnv(EnvConsulToken); ok && v != "" {
+		c.ConsulBackend.Token = v
+	}
 	if c.OpenStack.Cloud == "" {
 		// OS_CLOUD is the standard OpenStack environment selector for a clouds.yaml
 		// entry.
@@ -1981,8 +2030,10 @@ func (c *Config) Validate() error {
 		problems = append(problems, c.VaultBackend.problems()...)
 	case BackendAzureBlob:
 		problems = append(problems, c.AzureBlob.problems()...)
+	case BackendConsul:
+		problems = append(problems, c.ConsulBackend.problems()...)
 	default:
-		problems = append(problems, fmt.Sprintf("backend %q is not one of %s, %s, %s, %s, %s, %s, %s", c.Backend, BackendProxmox, BackendFile, BackendS3, BackendGCS, BackendKubernetes, BackendVault, BackendAzureBlob))
+		problems = append(problems, fmt.Sprintf("backend %q is not one of %s, %s, %s, %s, %s, %s, %s, %s", c.Backend, BackendProxmox, BackendFile, BackendS3, BackendGCS, BackendKubernetes, BackendVault, BackendAzureBlob, BackendConsul))
 	}
 	switch c.Payload.Kind {
 	case "":
@@ -2194,7 +2245,7 @@ func Init(identityFile string) (publicKey string, err error) {
 // Skeleton is the commented configuration file "klotho init" writes when
 // none exists.
 const Skeleton = `# klotho configuration. Every field is optional; see "klotho --help".
-# backend: proxmox            # or file, s3, gcs; default: proxmox when proxmox.url is set
+# backend: proxmox            # or file, s3, gcs, kubernetes, vault, azureblob, consul; default: proxmox when proxmox.url is set
 # stateDir: ~/.local/state/klotho
 # s3:                        # state backend; used only when backend: s3
 #   endpoint: http://minio.example:9000   # omit for AWS S3
@@ -2209,6 +2260,11 @@ const Skeleton = `# klotho configuration. Every field is optional; see "klotho -
 #   prefix: clusters
 #   # credentialsFile: ~/sa.json   # a path, not a key; empty uses Application
 #   #                              # Default Credentials (GOOGLE_APPLICATION_CREDENTIALS)
+# consul:                     # state backend; used only when backend: consul
+#   address: consul.example:8500   # or CONSUL_HTTP_ADDR; omit for the local agent
+#   prefix: klotho/clusters
+#   # datacenter: dc1         # optional; omit for the agent's own
+#   # token: set CONSUL_HTTP_TOKEN instead of storing it here
 # encryption:
 #   identityFile: ~/.config/klotho/identity.txt
 #   recipients: []           # default: the identity file's public keys

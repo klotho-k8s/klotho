@@ -19,6 +19,7 @@ import (
 	"github.com/klotho-k8s/klotho/pkg/state"
 	"github.com/klotho-k8s/klotho/provider/backend"
 	azureblobbackend "github.com/klotho-k8s/klotho/provider/backend/azureblob"
+	consulbackend "github.com/klotho-k8s/klotho/provider/backend/consul"
 	filebackend "github.com/klotho-k8s/klotho/provider/backend/file"
 	gcsbackend "github.com/klotho-k8s/klotho/provider/backend/gcs"
 	k8ssecretbackend "github.com/klotho-k8s/klotho/provider/backend/k8ssecret"
@@ -225,6 +226,18 @@ func newApp(c *cli.Command) (*app, error) {
 			Prefix:           ab.Prefix,
 			ConnectionString: ab.ConnectionString,
 			AccountKey:       ab.AccountKey,
+		}, codec)
+		if err != nil {
+			return nil, err
+		}
+		a.store = store
+	case config.BackendConsul:
+		cb := cfg.ConsulBackend
+		store, err := consulbackend.New(context.Background(), consulbackend.Config{
+			Address:    cb.Address,
+			Prefix:     cb.Prefix,
+			Datacenter: cb.Datacenter,
+			Token:      cb.Token,
 		}, codec)
 		if err != nil {
 			return nil, err
