@@ -132,7 +132,7 @@ type Store struct {
 // New builds a store for cfg, sealing reservation records with sealer. It does
 // not touch the network: the container is not checked and credentials are
 // resolved on first use.
-func New(ctx context.Context, cfg Config, sealer Sealer, opts ...Option) (*Store, error) {
+func New(_ context.Context, cfg Config, sealer Sealer, opts ...Option) (*Store, error) {
 	var o options
 	for _, opt := range opts {
 		opt(&o)
