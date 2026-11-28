@@ -23,7 +23,8 @@ func isolate(t *testing.T) string {
 	for _, e := range []string{EnvBackend, EnvStateDir, EnvIdentityFile, EnvRecipients,
 		EnvProxmoxURL, EnvProxmoxTokenID, EnvProxmoxSecret, EnvProxmoxInsecure,
 		EnvS3AccessKeyID, EnvS3SecretKey, EnvLinodeToken, EnvHetznerToken,
-		EnvVaultAddr, EnvVaultToken, EnvVaultNamespace} {
+		EnvVaultAddr, EnvVaultToken, EnvVaultNamespace,
+		EnvDynamoDBAccessKeyID, EnvDynamoDBSecretKey} {
 		t.Setenv(e, "")
 	}
 	return dir
@@ -589,6 +590,53 @@ consul:
 	writeConfig(t, "backend: consul\nconsul:\n  address: ftp://consul:8500\n")
 	if _, err := Load("", ""); err == nil || !strings.Contains(err.Error(), "consul") {
 		t.Errorf("bad address: %v", err)
+	}
+}
+
+func TestDynamoDBBackend(t *testing.T) {
+	isolate(t)
+
+	writeConfig(t, `
+backend: dynamodb
+dynamodb:
+  endpoint: http://localhost:8000
+  region: us-west-2
+  table: klotho-state
+`)
+	t.Setenv(EnvDynamoDBAccessKeyID, "AKIA")
+	t.Setenv(EnvDynamoDBSecretKey, "s3cret")
+	c, err := Load("", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.EffectiveBackend() != BackendDynamoDB {
+		t.Errorf("backend = %s", c.EffectiveBackend())
+	}
+	d := c.DynamoDBBackend
+	if d.Endpoint != "http://localhost:8000" || d.Region != "us-west-2" || d.Table != "klotho-state" {
+		t.Errorf("dynamodb = %+v", d)
+	}
+	// Credentials come from the environment, never the file.
+	if d.AccessKeyID != "AKIA" || d.SecretAccessKey != "s3cret" {
+		t.Errorf("credentials not taken from the environment: %+v", d)
+	}
+
+	// Errors name the dynamodb section.
+	for name, body := range map[string]string{
+		"missing table": "backend: dynamodb\n",
+		"bad endpoint":  "backend: dynamodb\ndynamodb:\n  table: t\n  endpoint: localhost:8000\n",
+	} {
+		writeConfig(t, body)
+		if _, err := Load("", ""); err == nil || !strings.Contains(err.Error(), "dynamodb") {
+			t.Errorf("%s: err = %v", name, err)
+		}
+	}
+
+	// One key without the other is rejected, naming the environment variable.
+	writeConfig(t, "backend: dynamodb\ndynamodb:\n  table: t\n")
+	t.Setenv(EnvDynamoDBSecretKey, "")
+	if _, err := Load("", ""); err == nil || !strings.Contains(err.Error(), EnvDynamoDBSecretKey) {
+		t.Errorf("one key only: err = %v", err)
 	}
 }
 
