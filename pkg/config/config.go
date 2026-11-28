@@ -231,15 +231,23 @@ const (
 
 // Backend names.
 const (
-	BackendFile       = "file"
-	BackendProxmox    = "proxmox"
-	BackendS3         = "s3"
-	BackendGCS        = "gcs"
-	BackendKubernetes = "kubernetes"
-	BackendVault      = "vault"
-	BackendAzureBlob  = "azureblob"
-	BackendConsul     = "consul"
-	BackendDynamoDB   = "dynamodb"
+	BackendFile          = "file"
+	BackendProxmox       = "proxmox"
+	BackendS3            = "s3"
+	BackendGCS           = "gcs"
+	BackendKubernetes    = "kubernetes"
+	BackendVault         = "vault"
+	BackendAzureBlob     = "azureblob"
+	BackendConsul        = "consul"
+	BackendDynamoDB      = "dynamodb"
+	BackendSecretManager = "secret-manager"
+)
+
+// Secret-manager driver provider names.
+const (
+	SecretManagerAWS   = "aws"
+	SecretManagerGCP   = "gcp"
+	SecretManagerAzure = "azure"
 )
 
 // Payload host kinds.
@@ -254,10 +262,11 @@ const DefaultPresignTTL = time.Hour
 // Config is the merged configuration.
 type Config struct {
 	// Backend is "proxmox", "file", "s3", "gcs", "kubernetes", "vault",
-	// "azureblob", "consul" or "dynamodb". Empty means the infrastructure
-	// provider's native store when it has one and is configured, else file; see
-	// EffectiveBackend. "s3", "gcs", "kubernetes", "vault", "azureblob",
-	// "consul" and "dynamodb" are never inferred and must be set explicitly.
+	// "azureblob", "consul", "dynamodb" or "secret-manager". Empty means the
+	// infrastructure provider's native store when it has one and is configured,
+	// else file; see EffectiveBackend. "s3", "gcs", "kubernetes", "vault",
+	// "azureblob", "consul", "dynamodb" and "secret-manager" are never inferred
+	// and must be set explicitly.
 	Backend string `json:"backend,omitempty"`
 	// Payload configures the host that serves files too large for a
 	// provider's user-data channel. Unset means none.
@@ -285,6 +294,9 @@ type Config struct {
 	// DynamoDBBackend configures the dynamodb state backend. It is used only
 	// when the effective backend is "dynamodb".
 	DynamoDBBackend DynamoDBBackend `json:"dynamodb,omitempty"`
+	// SecretManagerBackend configures the secret-manager state backend. It is
+	// used only when the effective backend is "secret-manager".
+	SecretManagerBackend SecretManagerBackend `json:"secretManager,omitempty"`
 	// SSHAuthorizedKeys are installed for the bootstrap node's default user.
 	SSHAuthorizedKeys []string     `json:"sshAuthorizedKeys,omitempty"`
 	Encryption        Encryption   `json:"encryption,omitempty"`
@@ -1387,6 +1399,52 @@ func (d DynamoDBBackend) problems() []string {
 	return problems
 }
 
+// SecretManagerBackend configures the secret-manager state backend: one backend
+// kind with three pluggable drivers (AWS Secrets Manager, GCP Secret Manager,
+// Azure Key Vault), selected by Provider. Each cluster's already-sealed state
+// record is stored as one named secret; the backend never holds a plaintext
+// state or a usable credential. The age encryption is done before the record
+// reaches the backend, so the secret manager adds IAM-scoping, audit and
+// rotation, not confidentiality.
+type SecretManagerBackend struct {
+	// Provider selects the driver: "aws", "gcp" or "azure". Required when
+	// backend is secret-manager.
+	Provider string `json:"provider,omitempty"`
+	// Region is the AWS region for the aws provider. Empty uses the default AWS
+	// credential chain's region (AWS_REGION, shared config).
+	Region string `json:"region,omitempty"`
+	// Project is the GCP project ID for the gcp provider. Required for gcp.
+	Project string `json:"project,omitempty"`
+	// VaultURL is the Azure Key Vault URL for the azure provider, e.g.
+	// https://my-vault.vault.azure.net/. Required for azure. Credentials come
+	// from each cloud's standard environment chain, never from this file.
+	VaultURL string `json:"vaultURL,omitempty"`
+}
+
+// problems lists what is wrong with a secret-manager backend section.
+func (s SecretManagerBackend) problems() []string {
+	var problems []string
+	switch s.Provider {
+	case SecretManagerAWS:
+		// Region is optional; the AWS credential chain can supply it.
+	case SecretManagerGCP:
+		if s.Project == "" {
+			problems = append(problems, "secretManager.project is required when secretManager.provider is gcp")
+		}
+	case SecretManagerAzure:
+		if s.VaultURL == "" {
+			problems = append(problems, "secretManager.vaultURL is required when secretManager.provider is azure")
+		} else if u, err := url.Parse(s.VaultURL); err != nil || u.Host == "" || u.Scheme != "https" {
+			problems = append(problems, fmt.Sprintf("secretManager.vaultURL %q must be an https URL", s.VaultURL))
+		}
+	case "":
+		problems = append(problems, "secretManager.provider is required when backend is secret-manager (aws, gcp or azure)")
+	default:
+		problems = append(problems, fmt.Sprintf("secretManager.provider %q is not one of %s, %s, %s", s.Provider, SecretManagerAWS, SecretManagerGCP, SecretManagerAzure))
+	}
+	return problems
+}
+
 // CAPI configures the Cluster API core, bootstrap and control plane
 // providers the operator installs, and the bootstrap node's add-ons.
 type CAPI struct {
@@ -2089,8 +2147,10 @@ func (c *Config) Validate() error {
 		problems = append(problems, c.ConsulBackend.problems()...)
 	case BackendDynamoDB:
 		problems = append(problems, c.DynamoDBBackend.problems()...)
+	case BackendSecretManager:
+		problems = append(problems, c.SecretManagerBackend.problems()...)
 	default:
-		problems = append(problems, fmt.Sprintf("backend %q is not one of %s, %s, %s, %s, %s, %s, %s, %s, %s", c.Backend, BackendProxmox, BackendFile, BackendS3, BackendGCS, BackendKubernetes, BackendVault, BackendAzureBlob, BackendConsul, BackendDynamoDB))
+		problems = append(problems, fmt.Sprintf("backend %q is not one of %s, %s, %s, %s, %s, %s, %s, %s, %s, %s", c.Backend, BackendProxmox, BackendFile, BackendS3, BackendGCS, BackendKubernetes, BackendVault, BackendAzureBlob, BackendConsul, BackendDynamoDB, BackendSecretManager))
 	}
 	switch c.Payload.Kind {
 	case "":
