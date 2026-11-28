@@ -535,6 +535,63 @@ azureblob:
 	}
 }
 
+func TestConsulBackend(t *testing.T) {
+	isolate(t)
+
+	writeConfig(t, `
+backend: consul
+consul:
+  address: consul.example:8500
+  prefix: klotho/clusters
+  datacenter: dc1
+`)
+	t.Setenv(EnvConsulToken, "s.consul-token")
+	c, err := Load("", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.EffectiveBackend() != BackendConsul {
+		t.Errorf("backend = %s", c.EffectiveBackend())
+	}
+	cb := c.ConsulBackend
+	if cb.Address != "consul.example:8500" || cb.Prefix != "klotho/clusters" || cb.Datacenter != "dc1" {
+		t.Errorf("consul = %+v", cb)
+	}
+	if cb.Token != "s.consul-token" {
+		t.Errorf("token not taken from the environment: %+v", cb)
+	}
+
+	// The token never comes from the file (DisallowUnknownFields rejects it).
+	writeConfig(t, "backend: consul\nconsul:\n  token: s.leak\n")
+	if _, err := Load("", ""); err == nil {
+		t.Error("token in the file accepted")
+	}
+
+	// The address may come from CONSUL_HTTP_ADDR instead of the file.
+	writeConfig(t, "backend: consul\n")
+	t.Setenv(EnvConsulAddr, "consul.env:8500")
+	c, err = Load("", "")
+	if err != nil {
+		t.Fatalf("address from %s: %v", EnvConsulAddr, err)
+	}
+	if c.ConsulBackend.Address != "consul.env:8500" {
+		t.Errorf("address not taken from %s: %+v", EnvConsulAddr, c.ConsulBackend)
+	}
+
+	// An empty address is allowed; the backend uses the local agent default.
+	t.Setenv(EnvConsulAddr, "")
+	writeConfig(t, "backend: consul\n")
+	if _, err := Load("", ""); err != nil {
+		t.Errorf("default address rejected: %v", err)
+	}
+
+	// A URL address with a non-http(s) scheme is rejected.
+	writeConfig(t, "backend: consul\nconsul:\n  address: ftp://consul:8500\n")
+	if _, err := Load("", ""); err == nil || !strings.Contains(err.Error(), "consul") {
+		t.Errorf("bad address: %v", err)
+	}
+}
+
 func TestPayloadS3(t *testing.T) {
 	isolate(t)
 

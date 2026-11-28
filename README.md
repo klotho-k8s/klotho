@@ -85,8 +85,11 @@ merges an optional `--profile` over it, then applies environment variables.
 klotho records a small, already-encrypted state blob per cluster. The `backend`
 field selects where it lives: `file` (the default, under `stateDir`), `proxmox`
 (the Proxmox provider's native store, used by default when `proxmox.url` is
-set), `s3` (any S3-compatible object store) or `gcs` (Google Cloud Storage).
-`s3` and `gcs` are never inferred and must be set explicitly.
+set), `s3` (any S3-compatible object store), `gcs` (Google Cloud Storage),
+`kubernetes` (a Secret in a separate target cluster), `vault` (HashiCorp Vault
+KV v2), `azureblob` (Azure Blob Storage) or `consul` (the Consul KV store).
+`s3`, `gcs`, `kubernetes`, `vault`, `azureblob` and `consul` are never inferred
+and must be set explicitly.
 
 ```yaml
 backend: gcs
@@ -101,6 +104,12 @@ The GCS backend authenticates with Application Default Credentials
 service account) and claims names atomically with object generation
 preconditions. See `provider/backend/gcs/README.md` (and
 `provider/backend/s3/README.md` for the S3-compatible equivalent).
+
+The Consul backend keeps each record under a key in the Consul KV store and
+claims names atomically with a check-and-set write. Its address comes from
+`consul.address` or `CONSUL_HTTP_ADDR`, and its ACL token only from
+`CONSUL_HTTP_TOKEN` (never the config file). See
+`provider/backend/consul/README.md`.
 
 ### Payload host (S3)
 
@@ -260,6 +269,9 @@ the code:
   (`backend: azureblob`), its `If-None-Match: *` atomic reservation, and the
   DefaultAzureCredential / connection-string / account-key auth it accepts from
   the environment only.
+- `provider/backend/consul/README.md`: the Consul KV state backend, why it
+  claims names with a check-and-set rather than a session lock, and its
+  environment-only ACL token.
 - `provider/payload/host.go`: why a payload host exists, how large klotho's
   user-data actually is, which providers' user-data caps it exceeds, and how
   to measure your own. The S3 host is implemented and tested; the create
