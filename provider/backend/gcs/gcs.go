@@ -23,6 +23,7 @@ import (
 	"sort"
 	"strings"
 
+	"cloud.google.com/go/auth/credentials"
 	"cloud.google.com/go/storage"
 	"github.com/googleapis/gax-go/v2/apierror"
 	"google.golang.org/api/googleapi"
@@ -146,9 +147,12 @@ func New(ctx context.Context, cfg Config, sealer Sealer, opts ...Option) (*Store
 // STORAGE_EMULATOR_HOST environment variable is honoured by the SDK, so an
 // emulator such as fake-gcs-server needs no endpoint field here.
 //
-// A configured credentials file is read here and passed as JSON rather than by
-// path (option.WithCredentialsFile is deprecated): klotho resolves the path,
-// never the SDK, and the key bytes never travel through configuration.
+// A configured credentials file is read here and loaded through the
+// credential-type-specific NewCredentialsFromJSON (the option.WithCredentials*
+// helpers and the DetectOptions credential fields are deprecated for a
+// potential security risk): klotho resolves the path, the loader validates
+// that the bytes are a service-account key, and neither the path nor the key
+// bytes travel through the SDK's own file handling or through configuration.
 func newClient(ctx context.Context, cfg Config) (api, error) {
 	var clientOpts []option.ClientOption
 	if cfg.CredentialsFile != "" {
@@ -156,7 +160,13 @@ func newClient(ctx context.Context, cfg Config) (api, error) {
 		if err != nil {
 			return nil, fmt.Errorf("gcs backend: read credentials file: %w", err)
 		}
-		clientOpts = append(clientOpts, option.WithCredentialsJSON(data))
+		creds, err := credentials.NewCredentialsFromJSON(credentials.ServiceAccount, data, &credentials.DetectOptions{
+			Scopes: []string{storage.ScopeReadWrite},
+		})
+		if err != nil {
+			return nil, fmt.Errorf("gcs backend: load service-account credentials: %w", err)
+		}
+		clientOpts = append(clientOpts, option.WithAuthCredentials(creds))
 	}
 	c, err := storage.NewClient(ctx, clientOpts...)
 	if err != nil {
