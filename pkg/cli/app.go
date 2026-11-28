@@ -20,6 +20,7 @@ import (
 	"github.com/klotho-k8s/klotho/provider/backend"
 	azureblobbackend "github.com/klotho-k8s/klotho/provider/backend/azureblob"
 	consulbackend "github.com/klotho-k8s/klotho/provider/backend/consul"
+	dynamodbbackend "github.com/klotho-k8s/klotho/provider/backend/dynamodb"
 	filebackend "github.com/klotho-k8s/klotho/provider/backend/file"
 	gcsbackend "github.com/klotho-k8s/klotho/provider/backend/gcs"
 	k8ssecretbackend "github.com/klotho-k8s/klotho/provider/backend/k8ssecret"
@@ -238,6 +239,19 @@ func newApp(c *cli.Command) (*app, error) {
 			Prefix:     cb.Prefix,
 			Datacenter: cb.Datacenter,
 			Token:      cb.Token,
+		}, codec)
+		if err != nil {
+			return nil, err
+		}
+		a.store = store
+	case config.BackendDynamoDB:
+		d := cfg.DynamoDBBackend
+		store, err := dynamodbbackend.New(context.Background(), dynamodbbackend.Config{
+			Endpoint:        d.Endpoint,
+			Region:          d.Region,
+			Table:           d.Table,
+			AccessKeyID:     d.AccessKeyID,
+			SecretAccessKey: d.SecretAccessKey,
 		}, codec)
 		if err != nil {
 			return nil, err

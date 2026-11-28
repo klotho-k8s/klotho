@@ -36,7 +36,7 @@ func New(info BuildInfo) *cli.Command {
 			},
 			&cli.StringFlag{
 				Name:    "backend",
-				Usage:   "state backend to use (proxmox, file, s3, gcs, kubernetes, vault, azureblob, consul)",
+				Usage:   "state backend to use (proxmox, file, s3, gcs, kubernetes, vault, azureblob, consul, dynamodb)",
 				Sources: cli.EnvVars("KLOTHO_BACKEND"),
 			},
 			&cli.StringFlag{

@@ -87,9 +87,9 @@ field selects where it lives: `file` (the default, under `stateDir`), `proxmox`
 (the Proxmox provider's native store, used by default when `proxmox.url` is
 set), `s3` (any S3-compatible object store), `gcs` (Google Cloud Storage),
 `kubernetes` (a Secret in a separate target cluster), `vault` (HashiCorp Vault
-KV v2), `azureblob` (Azure Blob Storage) or `consul` (the Consul KV store).
-`s3`, `gcs`, `kubernetes`, `vault`, `azureblob` and `consul` are never inferred
-and must be set explicitly.
+KV v2), `azureblob` (Azure Blob Storage), `consul` (the Consul KV store) or
+`dynamodb` (Amazon DynamoDB). `s3`, `gcs`, `kubernetes`, `vault`, `azureblob`,
+`consul` and `dynamodb` are never inferred and must be set explicitly.
 
 ```yaml
 backend: gcs
@@ -110,6 +110,24 @@ claims names atomically with a check-and-set write. Its address comes from
 `consul.address` or `CONSUL_HTTP_ADDR`, and its ACL token only from
 `CONSUL_HTTP_TOKEN` (never the config file). See
 `provider/backend/consul/README.md`.
+
+The `dynamodb` backend keeps one item per cluster in an Amazon DynamoDB table
+and claims names atomically with a conditional `PutItem`
+(`attribute_not_exists`), the Terraform state-lock pattern. It uses the standard
+AWS credential chain, so it pairs naturally with the `s3` payload host for AWS
+shops. See `provider/backend/dynamodb/README.md`.
+
+```yaml
+backend: dynamodb
+dynamodb:
+  region: us-east-1
+  table: klotho-state                  # required; must already exist
+  # endpoint: http://localhost:8000    # DynamoDB Local; omit for AWS DynamoDB
+```
+
+Credentials come from `KLOTHO_DYNAMODB_ACCESS_KEY_ID` and
+`KLOTHO_DYNAMODB_SECRET_ACCESS_KEY`, or the standard AWS credential chain when
+both are unset; keys are never read from the file.
 
 ### Payload host (S3)
 
@@ -272,6 +290,9 @@ the code:
 - `provider/backend/consul/README.md`: the Consul KV state backend, why it
   claims names with a check-and-set rather than a session lock, and its
   environment-only ACL token.
+- `provider/backend/dynamodb/README.md`: the Amazon DynamoDB state backend, the
+  table it needs, how it claims names with a conditional `PutItem`, and its
+  optional compare-and-swap for optimistic locking.
 - `provider/payload/host.go`: why a payload host exists, how large klotho's
   user-data actually is, which providers' user-data caps it exceeds, and how
   to measure your own. The S3 host is implemented and tested; the create

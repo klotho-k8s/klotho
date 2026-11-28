@@ -22,10 +22,12 @@
 //	KLOTHO_AZURE_STORAGE_ACCOUNT_KEY       azureblob backend account key (environment only)
 //	CONSUL_HTTP_ADDR            consul.address (when unset)
 //	CONSUL_HTTP_TOKEN           consul.token (environment only)
+//	KLOTHO_DYNAMODB_ACCESS_KEY_ID     dynamodb backend access key (environment only)
+//	KLOTHO_DYNAMODB_SECRET_ACCESS_KEY dynamodb backend secret key (environment only)
 //
 // klotho never writes the Proxmox secret, the S3 keys, the Azure storage
-// credentials or the Consul token back to disk, and none of those secrets are
-// accepted from the file at all.
+// credentials, the Consul token or the DynamoDB keys back to disk, and none of
+// those secrets are accepted from the file at all.
 package config
 
 import (
@@ -79,7 +81,12 @@ const (
 	// consul.token (never read from or written to the config file).
 	EnvConsulAddr  = "CONSUL_HTTP_ADDR"
 	EnvConsulToken = "CONSUL_HTTP_TOKEN"
-	EnvLinodeToken = "LINODE_TOKEN"
+	// EnvDynamoDBAccessKeyID and EnvDynamoDBSecretKey are optional static
+	// credentials for the dynamodb state backend. Unset, the standard AWS
+	// credential chain applies. They are never accepted from the config file.
+	EnvDynamoDBAccessKeyID = "KLOTHO_DYNAMODB_ACCESS_KEY_ID"
+	EnvDynamoDBSecretKey   = "KLOTHO_DYNAMODB_SECRET_ACCESS_KEY"
+	EnvLinodeToken         = "LINODE_TOKEN"
 	// EnvDOToken is the DigitalOcean API token; it sets digitalocean.token when
 	// that is unset. klotho never writes it back to disk.
 	EnvDOToken = "DIGITALOCEAN_TOKEN"
@@ -232,6 +239,7 @@ const (
 	BackendVault      = "vault"
 	BackendAzureBlob  = "azureblob"
 	BackendConsul     = "consul"
+	BackendDynamoDB   = "dynamodb"
 )
 
 // Payload host kinds.
@@ -246,10 +254,10 @@ const DefaultPresignTTL = time.Hour
 // Config is the merged configuration.
 type Config struct {
 	// Backend is "proxmox", "file", "s3", "gcs", "kubernetes", "vault",
-	// "azureblob" or "consul". Empty means the infrastructure provider's native
-	// store when it has one and is configured, else file; see EffectiveBackend.
-	// "s3", "gcs", "kubernetes", "vault", "azureblob" and "consul" are never
-	// inferred and must be set explicitly.
+	// "azureblob", "consul" or "dynamodb". Empty means the infrastructure
+	// provider's native store when it has one and is configured, else file; see
+	// EffectiveBackend. "s3", "gcs", "kubernetes", "vault", "azureblob",
+	// "consul" and "dynamodb" are never inferred and must be set explicitly.
 	Backend string `json:"backend,omitempty"`
 	// Payload configures the host that serves files too large for a
 	// provider's user-data channel. Unset means none.
@@ -274,6 +282,9 @@ type Config struct {
 	// ConsulBackend configures the consul state backend. It is used only when
 	// the effective backend is "consul".
 	ConsulBackend ConsulBackend `json:"consul,omitempty"`
+	// DynamoDBBackend configures the dynamodb state backend. It is used only
+	// when the effective backend is "dynamodb".
+	DynamoDBBackend DynamoDBBackend `json:"dynamodb,omitempty"`
 	// SSHAuthorizedKeys are installed for the bootstrap node's default user.
 	SSHAuthorizedKeys []string     `json:"sshAuthorizedKeys,omitempty"`
 	Encryption        Encryption   `json:"encryption,omitempty"`
@@ -1338,6 +1349,44 @@ func (c ConsulBackend) problems() []string {
 	return problems
 }
 
+// DynamoDBBackend configures the dynamodb state backend on Amazon DynamoDB. The
+// backend stores each cluster's already-sealed state record as one item; it
+// never holds a plaintext state or a usable credential. It pairs naturally with
+// the s3 payload host for AWS shops.
+type DynamoDBBackend struct {
+	// Endpoint overrides the DynamoDB endpoint, e.g. http://localhost:8000 for
+	// DynamoDB Local. Empty means real AWS DynamoDB.
+	Endpoint string `json:"endpoint,omitempty"`
+	// Region is the AWS region; empty means us-east-1.
+	Region string `json:"region,omitempty"`
+	// Table must exist, with partition key "name" (string); klotho does not
+	// create it. Required when backend is dynamodb.
+	Table string `json:"table,omitempty"`
+	// AccessKeyID and SecretAccessKey come only from the environment
+	// (EnvDynamoDBAccessKeyID, EnvDynamoDBSecretKey). Unset, the standard AWS
+	// credential chain (environment, shared config, instance role) applies.
+	AccessKeyID     string `json:"-"`
+	SecretAccessKey string `json:"-"`
+}
+
+// problems lists what is wrong with a DynamoDB backend section.
+func (d DynamoDBBackend) problems() []string {
+	var problems []string
+	if d.Table == "" {
+		problems = append(problems, "dynamodb.table is required when backend is dynamodb")
+	}
+	if d.Endpoint != "" {
+		u, err := url.Parse(d.Endpoint)
+		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+			problems = append(problems, fmt.Sprintf("dynamodb.endpoint %q must be an http(s) URL", d.Endpoint))
+		}
+	}
+	if (d.AccessKeyID == "") != (d.SecretAccessKey == "") {
+		problems = append(problems, fmt.Sprintf("%s and %s must be set together", EnvDynamoDBAccessKeyID, EnvDynamoDBSecretKey))
+	}
+	return problems
+}
+
 // CAPI configures the Cluster API core, bootstrap and control plane
 // providers the operator installs, and the bootstrap node's add-ons.
 type CAPI struct {
@@ -1859,6 +1908,12 @@ func (c *Config) applyEnv() error {
 	if v, ok := os.LookupEnv(EnvAzureStorageKey); ok && v != "" {
 		c.AzureBlob.AccountKey = v
 	}
+	if v, ok := os.LookupEnv(EnvDynamoDBAccessKeyID); ok && v != "" {
+		c.DynamoDBBackend.AccessKeyID = v
+	}
+	if v, ok := os.LookupEnv(EnvDynamoDBSecretKey); ok && v != "" {
+		c.DynamoDBBackend.SecretAccessKey = v
+	}
 	if v, ok := os.LookupEnv(EnvLinodeToken); ok && v != "" {
 		c.Linode.Token = v
 	}
@@ -2032,8 +2087,10 @@ func (c *Config) Validate() error {
 		problems = append(problems, c.AzureBlob.problems()...)
 	case BackendConsul:
 		problems = append(problems, c.ConsulBackend.problems()...)
+	case BackendDynamoDB:
+		problems = append(problems, c.DynamoDBBackend.problems()...)
 	default:
-		problems = append(problems, fmt.Sprintf("backend %q is not one of %s, %s, %s, %s, %s, %s, %s, %s", c.Backend, BackendProxmox, BackendFile, BackendS3, BackendGCS, BackendKubernetes, BackendVault, BackendAzureBlob, BackendConsul))
+		problems = append(problems, fmt.Sprintf("backend %q is not one of %s, %s, %s, %s, %s, %s, %s, %s, %s", c.Backend, BackendProxmox, BackendFile, BackendS3, BackendGCS, BackendKubernetes, BackendVault, BackendAzureBlob, BackendConsul, BackendDynamoDB))
 	}
 	switch c.Payload.Kind {
 	case "":
