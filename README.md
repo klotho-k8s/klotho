@@ -256,6 +256,10 @@ the code:
 - `provider/backend/vault/README.md`: the HashiCorp Vault KV v2 state backend,
   the `data/`/`metadata/` path split, and how `Reserve` and `Save` use
   check-and-set for atomicity.
+- `provider/backend/azureblob/README.md`: the Azure Blob state backend
+  (`backend: azureblob`), its `If-None-Match: *` atomic reservation, and the
+  DefaultAzureCredential / connection-string / account-key auth it accepts from
+  the environment only.
 - `provider/payload/host.go`: why a payload host exists, how large klotho's
   user-data actually is, which providers' user-data caps it exceeds, and how
   to measure your own. The S3 host is implemented and tested; the create
