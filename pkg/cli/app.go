@@ -27,6 +27,7 @@ import (
 	proxmoxbackend "github.com/klotho-k8s/klotho/provider/backend/proxmox"
 	s3backend "github.com/klotho-k8s/klotho/provider/backend/s3"
 	secretmanagerbackend "github.com/klotho-k8s/klotho/provider/backend/secretmanager"
+	sqlbackend "github.com/klotho-k8s/klotho/provider/backend/sql"
 	vaultbackend "github.com/klotho-k8s/klotho/provider/backend/vault"
 	"github.com/klotho-k8s/klotho/provider/controlplane"
 	"github.com/klotho-k8s/klotho/provider/controlplane/k0s"
@@ -265,6 +266,17 @@ func newApp(c *cli.Command) (*app, error) {
 			Region:   sm.Region,
 			Project:  sm.Project,
 			VaultURL: sm.VaultURL,
+		}, codec)
+		if err != nil {
+			return nil, err
+		}
+		a.store = store
+	case config.BackendPostgres, config.BackendSQL:
+		q := cfg.SQLBackend
+		store, err := sqlbackend.New(context.Background(), sqlbackend.Config{
+			DSN:    q.DSN,
+			Schema: q.Schema,
+			Table:  q.Table,
 		}, codec)
 		if err != nil {
 			return nil, err
