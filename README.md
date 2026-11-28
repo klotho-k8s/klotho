@@ -88,10 +88,11 @@ field selects where it lives: `file` (the default, under `stateDir`), `proxmox`
 set), `s3` (any S3-compatible object store), `gcs` (Google Cloud Storage),
 `kubernetes` (an Opaque Secret in a separate target cluster), `vault` (HashiCorp
 Vault KV v2), `azureblob` (Azure Blob Storage), `consul` (the Consul KV store),
-`dynamodb` (Amazon DynamoDB) or `secret-manager` (a cloud secret manager — AWS
-Secrets Manager, GCP Secret Manager or Azure Key Vault). `s3`, `gcs`,
-`kubernetes`, `vault`, `azureblob`, `consul`, `dynamodb` and `secret-manager`
-are never inferred and must be set explicitly.
+`dynamodb` (Amazon DynamoDB), `secret-manager` (a cloud secret manager — AWS
+Secrets Manager, GCP Secret Manager or Azure Key Vault), `postgres` (a SQL
+table) or `git` (a Git repository). `s3`, `gcs`, `kubernetes`, `vault`,
+`azureblob`, `consul`, `dynamodb`, `secret-manager`, `postgres` and `git` are
+never inferred and must be set explicitly.
 
 ```yaml
 backend: gcs
@@ -152,6 +153,26 @@ and GCP claim names atomically (create-only); Azure Key Vault has no create-only
 operation so its claim is best-effort, and its delete is a soft-delete. See
 `provider/backend/secretmanager/README.md` for the per-cloud reserve and delete
 caveats.
+
+The `git` backend commits each cluster's already-encrypted record as one file
+(one commit per change) and pushes it to a remote — GitHub, GitLab or any
+self-hosted Git server — giving portable, auditable history:
+
+```yaml
+backend: git
+git:
+  url: https://github.com/you/klotho-state.git  # required; ssh or https, no credential
+  branch: main                                   # optional; default main
+  prefix: clusters                               # optional path prefix
+  # cachePath: /var/lib/klotho/git               # optional; default under stateDir
+```
+
+Because the committed bytes are age ciphertext, the repository is safe even if
+public, though a **private repository is recommended**. Authentication comes
+from the environment (`KLOTHO_GIT_TOKEN` for https, the ssh-agent or
+`KLOTHO_GIT_SSH_KEY` for ssh) and is **never embedded in the URL**. Name claims
+rely on Git's ref compare-and-swap, which is weaker than the object-store
+preconditions — see `provider/backend/git/README.md` for the locking caveat.
 
 ### Payload host (S3)
 
@@ -322,6 +343,10 @@ the code:
   Secret Manager, Azure Key Vault) — why the already-age-encrypted record gains
   IAM/audit/rotation not confidentiality, and the per-cloud reserve-atomicity
   and delete/soft-delete caveats.
+- `provider/backend/git/README.md`: the Git state backend, why it commits
+  age-encrypted blobs rather than using platform repo secrets, how its
+  push-race retry works, and why its name-claim locking is weaker than the
+  object-store backends'.
 - `provider/payload/host.go`: why a payload host exists, how large klotho's
   user-data actually is, which providers' user-data caps it exceeds, and how
   to measure your own. The S3 host is implemented and tested; the create
