@@ -58,7 +58,13 @@ const (
 	EnvProxmoxInsecure = "KLOTHO_PROXMOX_INSECURE"
 	EnvS3AccessKeyID   = "KLOTHO_S3_ACCESS_KEY_ID"
 	EnvS3SecretKey     = "KLOTHO_S3_SECRET_ACCESS_KEY"
-	EnvLinodeToken     = "LINODE_TOKEN"
+	// EnvVaultAddr and EnvVaultToken are the standard Vault environment
+	// variables. They supply the vault state backend's address and token; the
+	// token is never accepted from or written to the config file.
+	EnvVaultAddr      = "VAULT_ADDR"
+	EnvVaultToken     = "VAULT_TOKEN"
+	EnvVaultNamespace = "VAULT_NAMESPACE"
+	EnvLinodeToken    = "LINODE_TOKEN"
 	// EnvDOToken is the DigitalOcean API token; it sets digitalocean.token when
 	// that is unset. klotho never writes it back to disk.
 	EnvDOToken = "DIGITALOCEAN_TOKEN"
@@ -208,6 +214,7 @@ const (
 	BackendS3         = "s3"
 	BackendGCS        = "gcs"
 	BackendKubernetes = "kubernetes"
+	BackendVault      = "vault"
 )
 
 // Payload host kinds.
@@ -221,10 +228,10 @@ const DefaultPresignTTL = time.Hour
 
 // Config is the merged configuration.
 type Config struct {
-	// Backend is "proxmox", "file", "s3", "gcs" or "kubernetes". Empty means the
-	// infrastructure provider's native store when it has one and is configured,
-	// else file; see EffectiveBackend. "s3", "gcs" and "kubernetes" are never
-	// inferred and must be set explicitly.
+	// Backend is "proxmox", "file", "s3", "gcs", "kubernetes" or "vault". Empty
+	// means the infrastructure provider's native store when it has one and is
+	// configured, else file; see EffectiveBackend. "s3", "gcs", "kubernetes" and
+	// "vault" are never inferred and must be set explicitly.
 	Backend string `json:"backend,omitempty"`
 	// Payload configures the host that serves files too large for a
 	// provider's user-data channel. Unset means none.
@@ -240,6 +247,9 @@ type Config struct {
 	// Kubernetes configures the kubernetes (Secret) state backend. It is used
 	// only when the effective backend is "kubernetes".
 	Kubernetes KubernetesBackend `json:"kubernetes,omitempty"`
+	// VaultBackend configures the vault state backend. It is used only when the
+	// effective backend is "vault".
+	VaultBackend VaultBackend `json:"vault,omitempty"`
 	// SSHAuthorizedKeys are installed for the bootstrap node's default user.
 	SSHAuthorizedKeys []string     `json:"sshAuthorizedKeys,omitempty"`
 	Encryption        Encryption   `json:"encryption,omitempty"`
@@ -1190,6 +1200,44 @@ func (k KubernetesBackend) problems() []string {
 	return problems
 }
 
+// VaultBackend configures the vault state backend: a HashiCorp Vault KV v2
+// secrets engine. The backend stores each cluster's already-sealed state record
+// as one secret; it never holds a plaintext state or an encryption key. The
+// Vault token is not stored here — it comes from the environment (VAULT_TOKEN)
+// and is never written back to disk.
+type VaultBackend struct {
+	// Address is the Vault server URL, e.g. https://vault.example:8200. Empty
+	// means the VAULT_ADDR environment variable (then the SDK default).
+	Address string `json:"address,omitempty"`
+	// Token is the Vault token. It comes only from the environment (VAULT_TOKEN),
+	// is never accepted from or written to the config file.
+	Token string `json:"-"`
+	// Mount is the path the KV v2 engine is mounted at; empty means "secret".
+	Mount string `json:"mount,omitempty"`
+	// Prefix is a path prefix below the mount under which every record is stored.
+	Prefix string `json:"prefix,omitempty"`
+	// Namespace is the Vault Enterprise / HCP namespace, if any. It comes from
+	// VAULT_NAMESPACE too.
+	Namespace string `json:"namespace,omitempty"`
+	// Insecure skips TLS verification when dialing Vault. Development only.
+	Insecure bool `json:"insecure,omitempty"`
+}
+
+// problems lists what is wrong with a vault backend section.
+func (v VaultBackend) problems() []string {
+	var problems []string
+	addr := v.Address
+	if addr == "" {
+		addr = os.Getenv(EnvVaultAddr)
+	}
+	if addr == "" {
+		problems = append(problems, fmt.Sprintf("vault.address is required when backend is vault (or set %s)", EnvVaultAddr))
+	} else if u, err := url.Parse(addr); err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		problems = append(problems, fmt.Sprintf("vault.address %q must be an http(s) URL", addr))
+	}
+	return problems
+}
+
 // CAPI configures the Cluster API core, bootstrap and control plane
 // providers the operator installs, and the bootstrap node's add-ons.
 type CAPI struct {
@@ -1692,6 +1740,19 @@ func (c *Config) applyEnv() error {
 		c.Payload.S3.SecretAccessKey = v
 		c.S3Backend.SecretAccessKey = v
 	}
+	if v, ok := os.LookupEnv(EnvVaultToken); ok && v != "" {
+		c.VaultBackend.Token = v
+	}
+	if c.VaultBackend.Address == "" {
+		if v, ok := os.LookupEnv(EnvVaultAddr); ok && v != "" {
+			c.VaultBackend.Address = v
+		}
+	}
+	if c.VaultBackend.Namespace == "" {
+		if v, ok := os.LookupEnv(EnvVaultNamespace); ok && v != "" {
+			c.VaultBackend.Namespace = v
+		}
+	}
 	if v, ok := os.LookupEnv(EnvLinodeToken); ok && v != "" {
 		c.Linode.Token = v
 	}
@@ -1851,8 +1912,10 @@ func (c *Config) Validate() error {
 		problems = append(problems, c.GCSBackend.problems()...)
 	case BackendKubernetes:
 		problems = append(problems, c.Kubernetes.problems()...)
+	case BackendVault:
+		problems = append(problems, c.VaultBackend.problems()...)
 	default:
-		problems = append(problems, fmt.Sprintf("backend %q is not one of %s, %s, %s, %s, %s", c.Backend, BackendProxmox, BackendFile, BackendS3, BackendGCS, BackendKubernetes))
+		problems = append(problems, fmt.Sprintf("backend %q is not one of %s, %s, %s, %s, %s, %s", c.Backend, BackendProxmox, BackendFile, BackendS3, BackendGCS, BackendKubernetes, BackendVault))
 	}
 	switch c.Payload.Kind {
 	case "":
