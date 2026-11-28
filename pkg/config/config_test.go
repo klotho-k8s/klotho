@@ -483,6 +483,20 @@ vault:
 	}
 }
 
+func TestMemoryBackend(t *testing.T) {
+	isolate(t)
+
+	// The memory backend needs no configuration and validates cleanly.
+	writeConfig(t, "backend: memory\n")
+	c, err := Load("", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.EffectiveBackend() != BackendMemory {
+		t.Errorf("backend = %s", c.EffectiveBackend())
+	}
+}
+
 func TestPayloadS3(t *testing.T) {
 	isolate(t)
 

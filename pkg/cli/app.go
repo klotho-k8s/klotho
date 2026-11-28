@@ -21,6 +21,7 @@ import (
 	filebackend "github.com/klotho-k8s/klotho/provider/backend/file"
 	gcsbackend "github.com/klotho-k8s/klotho/provider/backend/gcs"
 	k8ssecretbackend "github.com/klotho-k8s/klotho/provider/backend/k8ssecret"
+	memorybackend "github.com/klotho-k8s/klotho/provider/backend/memory"
 	proxmoxbackend "github.com/klotho-k8s/klotho/provider/backend/proxmox"
 	s3backend "github.com/klotho-k8s/klotho/provider/backend/s3"
 	vaultbackend "github.com/klotho-k8s/klotho/provider/backend/vault"
@@ -211,6 +212,12 @@ func newApp(c *cli.Command) (*app, error) {
 			Namespace: v.Namespace,
 			Insecure:  v.Insecure,
 		}, codec)
+		if err != nil {
+			return nil, err
+		}
+		a.store = store
+	case config.BackendMemory:
+		store, err := memorybackend.New(codec)
 		if err != nil {
 			return nil, err
 		}

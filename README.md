@@ -85,8 +85,10 @@ merges an optional `--profile` over it, then applies environment variables.
 klotho records a small, already-encrypted state blob per cluster. The `backend`
 field selects where it lives: `file` (the default, under `stateDir`), `proxmox`
 (the Proxmox provider's native store, used by default when `proxmox.url` is
-set), `s3` (any S3-compatible object store) or `gcs` (Google Cloud Storage).
-`s3` and `gcs` are never inferred and must be set explicitly.
+set), `s3` (any S3-compatible object store), `gcs` (Google Cloud Storage),
+`kubernetes` (a Secret in a separate cluster), `vault` (HashiCorp Vault KV v2)
+or `memory` (in-process, ephemeral, for embedding klotho as a library). These
+non-default backends are never inferred and must be set explicitly.
 
 ```yaml
 backend: gcs
@@ -256,6 +258,12 @@ the code:
 - `provider/backend/vault/README.md`: the HashiCorp Vault KV v2 state backend,
   the `data/`/`metadata/` path split, and how `Reserve` and `Save` use
   check-and-set for atomicity.
+- `provider/backend/memory/README.md`: the `backend: memory` in-process,
+  ephemeral store for embedding klotho as a library (e.g. an ephemeral/CI
+  daemon that creates and later deletes a cluster in one process). It keeps
+  state in RAM for the process's lifetime and **does not persist across
+  separate `klotho` CLI invocations** - use the `file` backend on a tmpfs path
+  for that.
 - `provider/payload/host.go`: why a payload host exists, how large klotho's
   user-data actually is, which providers' user-data caps it exceeds, and how
   to measure your own. The S3 host is implemented and tested; the create

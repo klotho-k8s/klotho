@@ -215,6 +215,7 @@ const (
 	BackendGCS        = "gcs"
 	BackendKubernetes = "kubernetes"
 	BackendVault      = "vault"
+	BackendMemory     = "memory"
 )
 
 // Payload host kinds.
@@ -228,10 +229,11 @@ const DefaultPresignTTL = time.Hour
 
 // Config is the merged configuration.
 type Config struct {
-	// Backend is "proxmox", "file", "s3", "gcs", "kubernetes" or "vault". Empty
-	// means the infrastructure provider's native store when it has one and is
-	// configured, else file; see EffectiveBackend. "s3", "gcs", "kubernetes" and
-	// "vault" are never inferred and must be set explicitly.
+	// Backend is "proxmox", "file", "s3", "gcs", "kubernetes", "vault" or
+	// "memory". Empty means the infrastructure provider's native store when it
+	// has one and is configured, else file; see EffectiveBackend. "s3", "gcs",
+	// "kubernetes", "vault" and "memory" are never inferred and must be set
+	// explicitly.
 	Backend string `json:"backend,omitempty"`
 	// Payload configures the host that serves files too large for a
 	// provider's user-data channel. Unset means none.
@@ -250,6 +252,9 @@ type Config struct {
 	// VaultBackend configures the vault state backend. It is used only when the
 	// effective backend is "vault".
 	VaultBackend VaultBackend `json:"vault,omitempty"`
+	// MemoryBackend configures the memory (in-process, ephemeral) state backend.
+	// It has no settings; the field exists for symmetry with the other backends.
+	MemoryBackend MemoryBackend `json:"memory,omitempty"`
 	// SSHAuthorizedKeys are installed for the bootstrap node's default user.
 	SSHAuthorizedKeys []string     `json:"sshAuthorizedKeys,omitempty"`
 	Encryption        Encryption   `json:"encryption,omitempty"`
@@ -1238,6 +1243,18 @@ func (v VaultBackend) problems() []string {
 	return problems
 }
 
+// MemoryBackend configures the memory state backend: an in-process, ephemeral
+// store that keeps each cluster's already-sealed state record in RAM for
+// exactly the process's lifetime. It has no settings and never persists across
+// separate klotho CLI invocations; it is meant for embedding klotho as a
+// library in a process that creates and later deletes a throwaway cluster. See
+// provider/backend/memory/README.md.
+type MemoryBackend struct{}
+
+// problems lists what is wrong with a memory backend section. There is nothing
+// to configure, so there is never anything wrong.
+func (MemoryBackend) problems() []string { return nil }
+
 // CAPI configures the Cluster API core, bootstrap and control plane
 // providers the operator installs, and the bootstrap node's add-ons.
 type CAPI struct {
@@ -1914,8 +1931,10 @@ func (c *Config) Validate() error {
 		problems = append(problems, c.Kubernetes.problems()...)
 	case BackendVault:
 		problems = append(problems, c.VaultBackend.problems()...)
+	case BackendMemory:
+		problems = append(problems, c.MemoryBackend.problems()...)
 	default:
-		problems = append(problems, fmt.Sprintf("backend %q is not one of %s, %s, %s, %s, %s, %s", c.Backend, BackendProxmox, BackendFile, BackendS3, BackendGCS, BackendKubernetes, BackendVault))
+		problems = append(problems, fmt.Sprintf("backend %q is not one of %s, %s, %s, %s, %s, %s, %s", c.Backend, BackendProxmox, BackendFile, BackendS3, BackendGCS, BackendKubernetes, BackendVault, BackendMemory))
 	}
 	switch c.Payload.Kind {
 	case "":
