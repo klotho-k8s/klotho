@@ -623,12 +623,12 @@ func addAutoscaler(b *generate.Bundle, req CreateRequest, spec cluster.Spec, log
 		return fmt.Errorf("bundle: %w", err)
 	}
 	od := opts
-	min, max := autoscalerSizes(od)
-	stamped, err := generate.SetAutoscaler(b, install, autoscaler.MinMaxAnnotations(min, max))
+	minSize, maxSize := autoscalerSizes(od)
+	stamped, err := generate.SetAutoscaler(b, install, autoscaler.MinMaxAnnotations(minSize, maxSize))
 	if err != nil {
 		return fmt.Errorf("bundle: %w", err)
 	}
-	log.Info("adding the cluster-autoscaler add-on", "min", min, "max", max, "machineDeployments", stamped)
+	log.Info("adding the cluster-autoscaler add-on", "min", minSize, "max", maxSize, "machineDeployments", stamped)
 	if stamped == 0 {
 		log.Warn("autoscaler finding: the bundle has no worker MachineDeployment to scale; the autoscaler installs but has nothing to autoscale until a worker pool exists (create with --worker-count N)",
 			"object", "MachineDeployment", "cluster", spec.Name)
@@ -636,7 +636,7 @@ func addAutoscaler(b *generate.Bundle, req CreateRequest, spec cluster.Spec, log
 	if skew := od.SkewFinding(); skew != "" {
 		log.Warn("autoscaler finding: "+skew, "object", "Deployment/"+autoscaler.Name, "field", "spec.template.spec.containers[0].image")
 	}
-	if min == 0 {
+	if minSize == 0 {
 		log.Warn("autoscaler finding: min size 0 enables scale-to-zero, but a pool only grows 0->1 when the autoscaler can read a would-be node's capacity; klotho grants it read access to the infrastructure MachineTemplate, which works only where the provider publishes template capacity - otherwise set the capacity.cluster-autoscaler.kubernetes.io/* annotations by hand (see docs/AUTOSCALER.md)",
 			"object", "MachineDeployment", "field", "metadata.annotations")
 	}
@@ -645,15 +645,15 @@ func addAutoscaler(b *generate.Bundle, req CreateRequest, spec cluster.Spec, log
 
 // autoscalerSizes resolves the min/max a request's options describe, applying
 // the same defaults the add-on module does.
-func autoscalerSizes(o autoscaler.Options) (min, max int) {
-	min, max = o.MinSize, o.MaxSize
-	if max == 0 && min == 0 {
+func autoscalerSizes(o autoscaler.Options) (minSize, maxSize int) {
+	minSize, maxSize = o.MinSize, o.MaxSize
+	if maxSize == 0 && minSize == 0 {
 		return autoscaler.DefaultMinSize, autoscaler.DefaultMaxSize
 	}
-	if max == 0 {
-		max = min
+	if maxSize == 0 {
+		maxSize = minSize
 	}
-	return min, max
+	return minSize, maxSize
 }
 
 func writeDryRun(ctx context.Context, deps Deps, req CreateRequest, st *cluster.State, ci *cloudinit.Bundle,

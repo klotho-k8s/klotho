@@ -9,7 +9,7 @@ import (
 
 func TestMinMaxAnnotations(t *testing.T) {
 	cases := []struct {
-		min, max         int
+		minSize, maxSize int
 		wantMin, wantMax string
 	}{
 		{1, 5, "1", "5"},
@@ -17,9 +17,9 @@ func TestMinMaxAnnotations(t *testing.T) {
 		{2, 2, "2", "2"},
 	}
 	for _, tc := range cases {
-		got := MinMaxAnnotations(tc.min, tc.max)
+		got := MinMaxAnnotations(tc.minSize, tc.maxSize)
 		if got[MinSizeAnnotation] != tc.wantMin || got[MaxSizeAnnotation] != tc.wantMax {
-			t.Errorf("MinMaxAnnotations(%d,%d) = %v", tc.min, tc.max, got)
+			t.Errorf("MinMaxAnnotations(%d,%d) = %v", tc.minSize, tc.maxSize, got)
 		}
 	}
 	// Exact annotation keys (regression guard against a typo).

@@ -91,12 +91,12 @@ func upgradeAutoscaler(ctx context.Context, cl kube.Cluster, name string, change
 	}
 
 	for _, md := range d.mds {
-		min, max := resolveSizes(md, change)
-		if err := patchMDAnnotations(ctx, cl, d.mdGVK, ns, md.GetName(), autoscaler.MinMaxAnnotations(min, max)); err != nil {
+		minSize, maxSize := resolveSizes(md, change)
+		if err := patchMDAnnotations(ctx, cl, d.mdGVK, ns, md.GetName(), autoscaler.MinMaxAnnotations(minSize, maxSize)); err != nil {
 			return err
 		}
-		log.Info("stamped autoscaler bounds", "machineDeployment", md.GetName(), "min", min, "max", max)
-		if min == 0 {
+		log.Info("stamped autoscaler bounds", "machineDeployment", md.GetName(), "min", minSize, "max", maxSize)
+		if minSize == 0 {
 			log.Warn("autoscaler finding: min 0 enables scale-to-zero, but a pool only grows 0->1 when the autoscaler can read a would-be node's capacity; klotho grants read of the infrastructure MachineTemplate, which works only where the provider publishes template capacity - otherwise set the capacity.cluster-autoscaler.kubernetes.io/* annotations by hand (see docs/AUTOSCALER.md)",
 				"machineDeployment", md.GetName())
 		}
@@ -132,8 +132,8 @@ func removeAutoscaler(ctx context.Context, cl kube.Cluster, name, cpVersion stri
 	}
 	// Strip klotho's node-group annotations (null deletes them in a merge patch).
 	for _, md := range d.mds {
-		clear := map[string]string{autoscaler.MinSizeAnnotation: "", autoscaler.MaxSizeAnnotation: ""}
-		if err := patchMDAnnotationsNull(ctx, cl, d.mdGVK, ns, md.GetName(), clear); err != nil {
+		clearKeys := map[string]string{autoscaler.MinSizeAnnotation: "", autoscaler.MaxSizeAnnotation: ""}
+		if err := patchMDAnnotationsNull(ctx, cl, d.mdGVK, ns, md.GetName(), clearKeys); err != nil {
 			return err
 		}
 		log.Info("cleared autoscaler bounds", "machineDeployment", md.GetName())
@@ -144,25 +144,25 @@ func removeAutoscaler(ctx context.Context, cl kube.Cluster, name, cpVersion stri
 // resolveSizes computes a MachineDeployment's min/max for a change: an explicit
 // --autoscaler-min / -max wins, else the pool's existing annotation, else the
 // module default.
-func resolveSizes(md *unstructured.Unstructured, change AutoscalerChange) (min, max int) {
-	min = annotationInt(md, autoscaler.MinSizeAnnotation, autoscaler.DefaultMinSize)
-	max = annotationInt(md, autoscaler.MaxSizeAnnotation, autoscaler.DefaultMaxSize)
+func resolveSizes(md *unstructured.Unstructured, change AutoscalerChange) (minSize, maxSize int) {
+	minSize = annotationInt(md, autoscaler.MinSizeAnnotation, autoscaler.DefaultMinSize)
+	maxSize = annotationInt(md, autoscaler.MaxSizeAnnotation, autoscaler.DefaultMaxSize)
 	if change.MinSet {
-		min = change.Min
+		minSize = change.Min
 	}
 	if change.MaxSet {
-		max = change.Max
+		maxSize = change.Max
 	}
-	if max < 1 {
-		max = 1
+	if maxSize < 1 {
+		maxSize = 1
 	}
-	if min > max {
-		min = max
+	if minSize > maxSize {
+		minSize = maxSize
 	}
-	if min < 0 {
-		min = 0
+	if minSize < 0 {
+		minSize = 0
 	}
-	return min, max
+	return minSize, maxSize
 }
 
 // annotationInt reads an integer annotation, falling back to def when absent or

@@ -166,10 +166,10 @@ func (o Options) image() (string, error) {
 
 // MinMaxAnnotations returns the two node-group discovery annotations for a
 // min/max. It is the single source of the annotation values both paths stamp.
-func MinMaxAnnotations(min, max int) map[string]string {
+func MinMaxAnnotations(minSize, maxSize int) map[string]string {
 	return map[string]string{
-		MinSizeAnnotation: strconv.Itoa(min),
-		MaxSizeAnnotation: strconv.Itoa(max),
+		MinSizeAnnotation: strconv.Itoa(minSize),
+		MaxSizeAnnotation: strconv.Itoa(maxSize),
 	}
 }
 
