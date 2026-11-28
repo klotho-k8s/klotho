@@ -253,6 +253,7 @@ const (
 	BackendPostgres      = "postgres"
 	// BackendSQL is an accepted alias for BackendPostgres.
 	BackendSQL = "sql"
+	BackendGit = "git"
 )
 
 // Secret-manager driver provider names.
@@ -274,11 +275,12 @@ const DefaultPresignTTL = time.Hour
 // Config is the merged configuration.
 type Config struct {
 	// Backend is "proxmox", "file", "s3", "gcs", "kubernetes", "vault",
-	// "azureblob", "consul", "dynamodb" or "secret-manager". Empty means the
-	// infrastructure provider's native store when it has one and is configured,
-	// else file; see EffectiveBackend. "s3", "gcs", "kubernetes", "vault",
-	// "azureblob", "consul", "dynamodb" and "secret-manager" are never inferred
-	// and must be set explicitly.
+	// "azureblob", "consul", "dynamodb", "secret-manager", "postgres" ("sql")
+	// or "git". Empty means the infrastructure provider's native store when it
+	// has one and is configured, else file; see EffectiveBackend. "s3", "gcs",
+	// "kubernetes", "vault", "azureblob", "consul", "dynamodb",
+	// "secret-manager", "postgres" and "git" are never inferred and must be set
+	// explicitly.
 	Backend string `json:"backend,omitempty"`
 	// Payload configures the host that serves files too large for a
 	// provider's user-data channel. Unset means none.
@@ -312,6 +314,9 @@ type Config struct {
 	// SQLBackend configures the postgres (sql) state backend. It is used only
 	// when the effective backend is "postgres" (or its alias "sql").
 	SQLBackend SQLBackend `json:"sql,omitempty"`
+	// GitBackend configures the git state backend. It is used only when the
+	// effective backend is "git".
+	GitBackend GitBackend `json:"git,omitempty"`
 	// SSHAuthorizedKeys are installed for the bootstrap node's default user.
 	SSHAuthorizedKeys []string     `json:"sshAuthorizedKeys,omitempty"`
 	Encryption        Encryption   `json:"encryption,omitempty"`
@@ -1503,6 +1508,42 @@ func (s SQLBackend) problems() []string {
 	return problems
 }
 
+// GitBackend configures the git state backend. Each cluster's already-sealed
+// state record is committed as one file at <prefix>/<name>.record, one commit
+// per change, and pushed to the remote. The backend commits age-encrypted
+// bytes, never a plaintext state; it never holds a usable credential, and it
+// refuses a URL that embeds one.
+type GitBackend struct {
+	// URL is the remote repository, ssh or https. Required when backend is git.
+	// It MUST NOT embed a credential: authentication comes from the environment
+	// (KLOTHO_GIT_TOKEN for https, the ssh-agent or KLOTHO_GIT_SSH_KEY for ssh).
+	URL string `json:"url,omitempty"`
+	// Branch records are committed to; empty means "main".
+	Branch string `json:"branch,omitempty"`
+	// Prefix is a path below which every record is committed.
+	Prefix string `json:"prefix,omitempty"`
+	// CachePath is the local working copy. Empty derives a stable per-repo path
+	// under the OS temp directory, cloned once and reused.
+	CachePath string `json:"cachePath,omitempty"`
+	// AuthorName and AuthorEmail identify klotho's commits; empty use a klotho
+	// default identity.
+	AuthorName  string `json:"authorName,omitempty"`
+	AuthorEmail string `json:"authorEmail,omitempty"`
+}
+
+// problems lists what is wrong with a git backend section.
+func (g GitBackend) problems() []string {
+	var problems []string
+	if g.URL == "" {
+		problems = append(problems, "git.url is required when backend is git")
+	} else if u, err := url.Parse(g.URL); err == nil && u.User != nil {
+		// A credential in the URL is written in plaintext into .git/config and
+		// leaks through later errors and logs; the backend refuses it too.
+		problems = append(problems, "git.url must not embed a credential; set KLOTHO_GIT_TOKEN instead")
+	}
+	return problems
+}
+
 // CAPI configures the Cluster API core, bootstrap and control plane
 // providers the operator installs, and the bootstrap node's add-ons.
 type CAPI struct {
@@ -2223,8 +2264,10 @@ func (c *Config) Validate() error {
 		problems = append(problems, c.SecretManagerBackend.problems()...)
 	case BackendPostgres, BackendSQL:
 		problems = append(problems, c.SQLBackend.problems()...)
+	case BackendGit:
+		problems = append(problems, c.GitBackend.problems()...)
 	default:
-		problems = append(problems, fmt.Sprintf("backend %q is not one of %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s", c.Backend, BackendProxmox, BackendFile, BackendS3, BackendGCS, BackendKubernetes, BackendVault, BackendAzureBlob, BackendConsul, BackendDynamoDB, BackendSecretManager, BackendPostgres))
+		problems = append(problems, fmt.Sprintf("backend %q is not one of %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s", c.Backend, BackendProxmox, BackendFile, BackendS3, BackendGCS, BackendKubernetes, BackendVault, BackendAzureBlob, BackendConsul, BackendDynamoDB, BackendSecretManager, BackendPostgres, BackendGit))
 	}
 	switch c.Payload.Kind {
 	case "":

@@ -23,6 +23,7 @@ import (
 	dynamodbbackend "github.com/klotho-k8s/klotho/provider/backend/dynamodb"
 	filebackend "github.com/klotho-k8s/klotho/provider/backend/file"
 	gcsbackend "github.com/klotho-k8s/klotho/provider/backend/gcs"
+	gitbackend "github.com/klotho-k8s/klotho/provider/backend/git"
 	k8ssecretbackend "github.com/klotho-k8s/klotho/provider/backend/k8ssecret"
 	proxmoxbackend "github.com/klotho-k8s/klotho/provider/backend/proxmox"
 	s3backend "github.com/klotho-k8s/klotho/provider/backend/s3"
@@ -277,6 +278,26 @@ func newApp(c *cli.Command) (*app, error) {
 			DSN:    q.DSN,
 			Schema: q.Schema,
 			Table:  q.Table,
+		}, codec)
+		if err != nil {
+			return nil, err
+		}
+		a.store = store
+	case config.BackendGit:
+		g := cfg.GitBackend
+		cache := g.CachePath
+		if cache == "" {
+			// Default the working copy under the state directory so it is reused
+			// across runs and lives beside the other backends' caches.
+			cache = filepath.Join(cfg.StateDir, "git")
+		}
+		store, err := gitbackend.New(gitbackend.Config{
+			URL:         g.URL,
+			Branch:      g.Branch,
+			Prefix:      g.Prefix,
+			CachePath:   cache,
+			AuthorName:  g.AuthorName,
+			AuthorEmail: g.AuthorEmail,
 		}, codec)
 		if err != nil {
 			return nil, err
