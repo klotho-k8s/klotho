@@ -84,6 +84,18 @@ func (p *Provider) Teardown(ctx context.Context, state *cluster.State, plan *inf
 		}
 		if err := p.rt.Remove(ctx, r.ID); err != nil {
 			errs = append(errs, fmt.Errorf("removing %s: %w", r.ID, err))
+			continue
+		}
+		// `rm --volumes` already removed the container's anonymous volumes;
+		// explicitly remove the named node volumes it leaves behind (CAPD's
+		// kindest/node container keeps its state on a named "/var" volume), so a
+		// force delete does not leak one. Only volumes of this verified
+		// cluster-labelled container are touched, and RemoveVolume refuses a
+		// volume still used elsewhere, so nothing outside the cluster is removed.
+		for _, vol := range c.Volumes {
+			if err := p.rt.RemoveVolume(ctx, vol); err != nil {
+				errs = append(errs, fmt.Errorf("removing volume %s of %s: %w", vol, r.ID, err))
+			}
 		}
 	}
 	// Networks last, after their containers are gone, so the removal is not

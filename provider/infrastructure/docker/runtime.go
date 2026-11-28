@@ -25,9 +25,16 @@ type Runtime interface {
 	// the provider learns the load balancer's host-reachable endpoint, which
 	// differs from its container-network address on a rootless runtime.
 	PublishedPort(ctx context.Context, name string, containerPort int) (host string, port int, err error)
-	// Remove force-removes the named container; a missing container is not an
-	// error.
+	// Remove force-removes the named container together with its anonymous
+	// volumes (docker/podman `rm --force --volumes`); a missing container is not
+	// an error.
 	Remove(ctx context.Context, name string) error
+	// RemoveVolume removes a volume by name. A missing volume, or one still in
+	// use by another container, is not an error: the volume simply stays, so a
+	// volume shared outside the cluster is never destroyed. It clears the named
+	// node volumes `rm --volumes` leaves behind (that flag removes only a
+	// container's anonymous volumes).
+	RemoveVolume(ctx context.Context, name string) error
 	// RunNetworkRemove removes a Docker network; a missing network, or one still
 	// in use, is not an error (the shared network simply stays).
 	RemoveNetwork(ctx context.Context, name string) error
@@ -98,6 +105,10 @@ type Container struct {
 	// IP is the container's address on its Docker network, empty when the
 	// container is not running or has no address yet.
 	IP string
+	// Volumes are the names of the named/anonymous volumes mounted into the
+	// container (bind mounts, such as the host runtime socket, are excluded).
+	// Inspect populates it; List does not.
+	Volumes []string
 }
 
 // Role returns the container's CAPD role label, or "".

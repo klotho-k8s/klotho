@@ -173,11 +173,33 @@ func deleteViaClusterAPI(ctx context.Context, deps Deps, name string, st *cluste
 	return nil
 }
 
+// apiGoneGrace is how long the workload cluster's API must stay continuously
+// unreachable during a watched delete before klotho stops waiting for Cluster
+// API and sweeps the rest itself.
+//
+// On a single-node self-hosted cluster, deleting the Cluster tears down the one
+// control-plane node, which is the node running the Cluster API controllers, so
+// the Cluster finalizer can never complete and the infrastructure never drains
+// to zero on its own. Rather than wait out the full --watch-timeout (20m by
+// default), the watch notices the sustained API outage and falls through to the
+// host-side teardown sweep in seconds.
+//
+// The grace window is deliberately long relative to the poll interval so a brief
+// blip during an otherwise healthy delete does not trigger an early sweep: the
+// API must be gone across several consecutive polls. A multi-node delete, where
+// the API stays up on the surviving control-plane nodes, never trips it.
+const apiGoneGrace = 30 * time.Second
+
 // watchDeletion polls the provider's teardown plan until nothing of the
-// cluster is left in the infrastructure, or the watch times out. A timeout is
-// not an error: the caller sweeps whatever remains.
+// cluster is left in the infrastructure, the workload API has been gone long
+// enough that Cluster API can no longer finish (the self-hosted single-node
+// case), or the watch times out. None of these is an error: the caller sweeps
+// whatever remains, so the final outcome is identical either way.
 func watchDeletion(ctx context.Context, deps Deps, st *cluster.State, cl kube.Cluster, opts DeleteOptions, log *slog.Logger) error {
 	deadline := deps.now().Add(opts.watchTimeout())
+	// apiGoneSince is the time the workload API first became unreachable in the
+	// current outage, or zero while it is reachable.
+	var apiGoneSince time.Time
 	for {
 		plan, err := deps.Infra.Plan(ctx, st)
 		if err != nil {
@@ -187,6 +209,26 @@ func watchDeletion(ctx context.Context, deps Deps, st *cluster.State, cl kube.Cl
 		log.Info("waiting for Cluster API to delete the cluster", "resources", remaining, "machines", machineCount(ctx, cl))
 		if remaining == 0 {
 			return nil
+		}
+		// Early-sweep trigger: if the workload API has been continuously
+		// unreachable for apiGoneGrace, the in-cluster Cluster API controllers
+		// are gone for good (deleting the Cluster took down the only node
+		// running them) and will never finish the teardown. Stop waiting and
+		// let the caller sweep, instead of burning the whole watch timeout. A
+		// transient blip resets the window, so a healthy delete never trips it.
+		now := deps.now()
+		if readyErr := cl.Ready(ctx); readyErr != nil {
+			if apiGoneSince.IsZero() {
+				apiGoneSince = now
+				log.Info("workload API unreachable; watching to see whether it recovers", "err", readyErr)
+			} else if now.Sub(apiGoneSince) >= apiGoneGrace {
+				log.Warn("workload API unreachable for a sustained window; Cluster API cannot finish the delete, sweeping now",
+					"unreachableFor", now.Sub(apiGoneSince), "resources", remaining)
+				return nil
+			}
+		} else if !apiGoneSince.IsZero() {
+			log.Info("workload API reachable again; continuing to watch Cluster API")
+			apiGoneSince = time.Time{}
 		}
 		if !deps.now().Before(deadline) {
 			log.Warn("timed out watching deletion; sweeping the rest", "resources", remaining)

@@ -18,6 +18,7 @@ type fakeRuntime struct {
 	ports           map[string]int        // container name -> published host port
 	removed         []string
 	removedNetworks []string
+	removedVolumes  []string
 	cleanup         *CleanupOpts
 }
 
@@ -102,6 +103,16 @@ func (f *fakeRuntime) Remove(_ context.Context, name string) error {
 	defer f.mu.Unlock()
 	delete(f.containers, name)
 	f.removed = append(f.removed, name)
+	return nil
+}
+
+func (f *fakeRuntime) RemoveVolume(_ context.Context, name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if name == "" {
+		return nil
+	}
+	f.removedVolumes = append(f.removedVolumes, name)
 	return nil
 }
 

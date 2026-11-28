@@ -175,6 +175,34 @@ func TestPlanAndTeardown(t *testing.T) {
 	}
 }
 
+func TestTeardownRemovesNodeVolumes(t *testing.T) {
+	rt := newFakeRuntime()
+	p := newProvider(rt)
+	// The bootstrap node keeps its state on a named "/var" volume that
+	// `rm --volumes` does not clear; the worker has no extra volume.
+	rt.containers["c1-bootstrap"] = &Container{
+		Name: "c1-bootstrap", Running: true,
+		Labels:  map[string]string{ClusterLabelKey: "c1"},
+		Volumes: []string{"c1-bootstrap-var"},
+	}
+	rt.containers["c1-md-0-xyz"] = &Container{
+		Name: "c1-md-0-xyz", Running: true,
+		Labels: map[string]string{ClusterLabelKey: "c1"},
+	}
+
+	state := &cluster.State{Spec: cluster.Spec{Name: "c1"}}
+	plan, err := p.Plan(context.Background(), state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Teardown(context.Background(), state, plan); err != nil {
+		t.Fatal(err)
+	}
+	if len(rt.removedVolumes) != 1 || rt.removedVolumes[0] != "c1-bootstrap-var" {
+		t.Fatalf("expected the node volume to be removed, got %v", rt.removedVolumes)
+	}
+}
+
 func TestTeardownRefusesUnlabeled(t *testing.T) {
 	rt := newFakeRuntime()
 	p := newProvider(rt)
