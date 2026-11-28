@@ -151,6 +151,13 @@ func (p *Provider) configYAML(kcp *controlPlane, ep cluster.Endpoint, nw network
 		cfg["kubelet-arg"] = []string{
 			"fail-swap-on=false",
 			"provider-id=docker:////" + nodeName,
+			// On a rootless container runtime (rootless podman) the node
+			// container's /proc/sys is read-only, so the kubelet cannot write
+			// vm/overcommit_memory or kernel/panic and its ContainerManager
+			// fails to start. KubeletInUserNamespace makes the kubelet tolerate
+			// those denied writes, the same gate kind sets for rootless nodes.
+			// It is harmless under a rootful runtime (the writes still succeed).
+			"feature-gates=KubeletInUserNamespace=true",
 		}
 	}
 
