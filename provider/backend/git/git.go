@@ -20,6 +20,7 @@ package git
 
 import (
 	"context"
+	cryptorand "crypto/rand"
 	"errors"
 	"fmt"
 	"os"
@@ -235,7 +236,15 @@ func (s *Store) Reserve(ctx context.Context, name string) (bool, error) {
 		if exists {
 			return false, nil
 		}
-		if err := s.writeCommit(wt, rel, record, "klotho: reserve "+name); err != nil {
+		// The reservation record is identical for every caller (an empty,
+		// name-only claim), so without a unique element every concurrent reserver
+		// of the same name would build a byte-identical commit with the same SHA.
+		// Git would then treat each push as already-up-to-date and report every
+		// caller a winner. A per-attempt nonce in the commit message makes each
+		// reservation a distinct object, so Git's ref update picks exactly one
+		// winner and the losers are rejected non-fast-forward and retry.
+		msg := fmt.Sprintf("klotho: reserve %s\n\nreservation-id: %s", name, newNonce())
+		if err := s.writeCommit(wt, rel, record, msg); err != nil {
 			return false, fmt.Errorf("git backend: reserve %s: %w", name, err)
 		}
 		err = s.push(ctx, repo)
@@ -530,9 +539,36 @@ func (s *Store) refresh(ctx context.Context, repo *gogit.Repository) (*gogit.Wor
 	return wt, nil
 }
 
+// remotePushLocks serialises pushes to each remote URL within this process.
+// Across processes a real Git server serialises its own ref updates; this lock
+// covers the in-process case where several Store values share a remote (and a
+// local bare repo, whose git-receive-pack is not built for concurrent writers
+// and fails transiently under them). Serialising pushes means a loser reads an
+// advertisement that already reflects the winner's commit and is cleanly
+// rejected non-fast-forward, rather than racing git's object migration.
+var (
+	remotePushLocksMu sync.Mutex
+	remotePushLocks   = map[string]*sync.Mutex{}
+)
+
+func remotePushLock(url string) *sync.Mutex {
+	remotePushLocksMu.Lock()
+	defer remotePushLocksMu.Unlock()
+	m := remotePushLocks[url]
+	if m == nil {
+		m = new(sync.Mutex)
+		remotePushLocks[url] = m
+	}
+	return m
+}
+
 // push sends the local branch to the remote. A non-fast-forward rejection is
-// returned as-is for the caller's race loop to classify.
+// returned as-is for the caller's race loop to classify. Pushes to the same
+// remote are serialised within the process (see remotePushLocks).
 func (s *Store) push(ctx context.Context, repo *gogit.Repository) error {
+	lock := remotePushLock(s.url)
+	lock.Lock()
+	defer lock.Unlock()
 	spec := gitconfig.RefSpec(fmt.Sprintf("refs/heads/%s:refs/heads/%s", s.branch, s.branch))
 	err := repo.PushContext(ctx, &gogit.PushOptions{
 		RemoteName: remoteName,
@@ -565,8 +601,11 @@ func fileExists(wt *gogit.Worktree, rel string) (bool, error) {
 // When two writers both create the branch from an empty remote, the loser's
 // create is rejected as "reference already exists". When the branch's tip moved
 // between a writer's reference discovery and its atomic ref update, the
-// compare-and-swap is rejected as "incorrect old value provided".
-// ErrForceNeeded covers the "some refs were not updated" path.
+// compare-and-swap is rejected as "incorrect old value provided", "cannot lock
+// ref", "failed to lock" or "fetch first" depending on the server, or "failed
+// to update ref" from go-git's in-process server. ErrForceNeeded covers the
+// "some refs were not updated" path. All of these mean the same thing to
+// Reserve: another writer won, so refresh and re-check rather than fail.
 func isNonFastForward(err error) bool {
 	if err == nil {
 		return false
@@ -577,7 +616,16 @@ func isNonFastForward(err error) bool {
 	msg := err.Error()
 	return strings.Contains(msg, "non-fast-forward") ||
 		strings.Contains(msg, "reference already exists") ||
-		strings.Contains(msg, "incorrect old value provided")
+		strings.Contains(msg, "incorrect old value provided") ||
+		strings.Contains(msg, "failed to update ref") ||
+		strings.Contains(msg, "cannot lock ref") ||
+		strings.Contains(msg, "failed to lock") ||
+		strings.Contains(msg, "fetch first") ||
+		// Transient git-receive-pack contention when several pushes hit one
+		// repository at once (notably a local bare repo): the push did not land,
+		// so refresh and retry rather than fail.
+		strings.Contains(msg, "unable to migrate objects to permanent storage") ||
+		strings.Contains(msg, "cannot lock")
 }
 
 // isEmptyOrMissingBranch reports whether err means the remote is reachable but
@@ -613,4 +661,15 @@ func branchOr(b string) string {
 		return DefaultBranch
 	}
 	return b
+}
+
+// newNonce returns a token unique to this reservation attempt, used to make the
+// reservation commit a distinct Git object even when the record bytes, author,
+// message and second-resolution timestamp are identical to a concurrent peer's.
+// It mixes the high-resolution clock (distinct per goroutine) with random bytes
+// (distinct per process), so no two attempts collide.
+func newNonce() string {
+	var b [12]byte
+	_, _ = cryptorand.Read(b[:])
+	return fmt.Sprintf("%x-%x", time.Now().UnixNano(), b)
 }
