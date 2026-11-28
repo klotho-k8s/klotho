@@ -23,6 +23,7 @@ import (
 	k8ssecretbackend "github.com/klotho-k8s/klotho/provider/backend/k8ssecret"
 	proxmoxbackend "github.com/klotho-k8s/klotho/provider/backend/proxmox"
 	s3backend "github.com/klotho-k8s/klotho/provider/backend/s3"
+	vaultbackend "github.com/klotho-k8s/klotho/provider/backend/vault"
 	"github.com/klotho-k8s/klotho/provider/controlplane"
 	"github.com/klotho-k8s/klotho/provider/controlplane/k0s"
 	"github.com/klotho-k8s/klotho/provider/controlplane/k3s"
@@ -195,6 +196,20 @@ func newApp(c *cli.Command) (*app, error) {
 			Kubeconfig: config.Expand(k.Kubeconfig),
 			Context:    k.Context,
 			Namespace:  k.Namespace,
+		}, codec)
+		if err != nil {
+			return nil, err
+		}
+		a.store = store
+	case config.BackendVault:
+		v := cfg.VaultBackend
+		store, err := vaultbackend.New(vaultbackend.Config{
+			Address:   v.Address,
+			Token:     v.Token,
+			Mount:     v.Mount,
+			Prefix:    v.Prefix,
+			Namespace: v.Namespace,
+			Insecure:  v.Insecure,
 		}, codec)
 		if err != nil {
 			return nil, err
