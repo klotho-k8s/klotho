@@ -86,10 +86,12 @@ klotho records a small, already-encrypted state blob per cluster. The `backend`
 field selects where it lives: `file` (the default, under `stateDir`), `proxmox`
 (the Proxmox provider's native store, used by default when `proxmox.url` is
 set), `s3` (any S3-compatible object store), `gcs` (Google Cloud Storage),
-`kubernetes` (a Secret in a separate target cluster), `vault` (HashiCorp Vault
-KV v2), `azureblob` (Azure Blob Storage), `consul` (the Consul KV store) or
-`dynamodb` (Amazon DynamoDB). `s3`, `gcs`, `kubernetes`, `vault`, `azureblob`,
-`consul` and `dynamodb` are never inferred and must be set explicitly.
+`kubernetes` (an Opaque Secret in a separate target cluster), `vault` (HashiCorp
+Vault KV v2), `azureblob` (Azure Blob Storage), `consul` (the Consul KV store),
+`dynamodb` (Amazon DynamoDB) or `secret-manager` (a cloud secret manager — AWS
+Secrets Manager, GCP Secret Manager or Azure Key Vault). `s3`, `gcs`,
+`kubernetes`, `vault`, `azureblob`, `consul`, `dynamodb` and `secret-manager`
+are never inferred and must be set explicitly.
 
 ```yaml
 backend: gcs
@@ -128,6 +130,28 @@ dynamodb:
 Credentials come from `KLOTHO_DYNAMODB_ACCESS_KEY_ID` and
 `KLOTHO_DYNAMODB_SECRET_ACCESS_KEY`, or the standard AWS credential chain when
 both are unset; keys are never read from the file.
+
+The `secret-manager` backend keeps each record as one named secret
+(`klotho-state-<name>`) in a cloud secret manager, with pluggable drivers
+selected by `provider`:
+
+```yaml
+backend: secret-manager
+secretManager:
+  provider: aws            # aws | gcp | azure
+  region: us-east-1        # aws only (optional)
+  # project: my-project    # gcp only (required)
+  # vaultURL: https://my-vault.vault.azure.net/   # azure only (required)
+```
+
+State is already age-encrypted before it reaches the backend, so a secret
+manager adds IAM-scoped access, an audit trail and the cloud's rotation and
+recovery machinery, not confidentiality. Each driver uses its cloud's standard
+environment credential chain; no credential is read from the config file. AWS
+and GCP claim names atomically (create-only); Azure Key Vault has no create-only
+operation so its claim is best-effort, and its delete is a soft-delete. See
+`provider/backend/secretmanager/README.md` for the per-cloud reserve and delete
+caveats.
 
 ### Payload host (S3)
 
@@ -293,6 +317,11 @@ the code:
 - `provider/backend/dynamodb/README.md`: the Amazon DynamoDB state backend, the
   table it needs, how it claims names with a conditional `PutItem`, and its
   optional compare-and-swap for optimistic locking.
+- `provider/backend/secretmanager/README.md`: the unified cloud secret-manager
+  state backend — one kind, three pluggable drivers (AWS Secrets Manager, GCP
+  Secret Manager, Azure Key Vault) — why the already-age-encrypted record gains
+  IAM/audit/rotation not confidentiality, and the per-cloud reserve-atomicity
+  and delete/soft-delete caveats.
 - `provider/payload/host.go`: why a payload host exists, how large klotho's
   user-data actually is, which providers' user-data caps it exceeds, and how
   to measure your own. The S3 host is implemented and tested; the create

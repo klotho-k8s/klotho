@@ -26,6 +26,7 @@ import (
 	k8ssecretbackend "github.com/klotho-k8s/klotho/provider/backend/k8ssecret"
 	proxmoxbackend "github.com/klotho-k8s/klotho/provider/backend/proxmox"
 	s3backend "github.com/klotho-k8s/klotho/provider/backend/s3"
+	secretmanagerbackend "github.com/klotho-k8s/klotho/provider/backend/secretmanager"
 	vaultbackend "github.com/klotho-k8s/klotho/provider/backend/vault"
 	"github.com/klotho-k8s/klotho/provider/controlplane"
 	"github.com/klotho-k8s/klotho/provider/controlplane/k0s"
@@ -252,6 +253,18 @@ func newApp(c *cli.Command) (*app, error) {
 			Table:           d.Table,
 			AccessKeyID:     d.AccessKeyID,
 			SecretAccessKey: d.SecretAccessKey,
+		}, codec)
+		if err != nil {
+			return nil, err
+		}
+		a.store = store
+	case config.BackendSecretManager:
+		sm := cfg.SecretManagerBackend
+		store, err := secretmanagerbackend.New(context.Background(), secretmanagerbackend.Config{
+			Provider: sm.Provider,
+			Region:   sm.Region,
+			Project:  sm.Project,
+			VaultURL: sm.VaultURL,
 		}, codec)
 		if err != nil {
 			return nil, err

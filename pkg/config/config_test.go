@@ -640,6 +640,55 @@ dynamodb:
 	}
 }
 
+func TestSecretManagerBackend(t *testing.T) {
+	isolate(t)
+
+	writeConfig(t, `
+backend: secret-manager
+secretManager:
+  provider: aws
+  region: eu-west-1
+`)
+	c, err := Load("", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.EffectiveBackend() != BackendSecretManager {
+		t.Errorf("backend = %s", c.EffectiveBackend())
+	}
+	sm := c.SecretManagerBackend
+	if sm.Provider != "aws" || sm.Region != "eu-west-1" {
+		t.Errorf("secretManager = %+v", sm)
+	}
+
+	// gcp requires a project; azure requires an https vaultURL; an unknown
+	// provider and a missing provider both fail, and every message names the
+	// secretManager section.
+	for name, body := range map[string]string{
+		"missing provider": "backend: secret-manager\n",
+		"unknown provider": "backend: secret-manager\nsecretManager:\n  provider: oracle\n",
+		"gcp no project":   "backend: secret-manager\nsecretManager:\n  provider: gcp\n",
+		"azure no vault":   "backend: secret-manager\nsecretManager:\n  provider: azure\n",
+		"azure bad vault":  "backend: secret-manager\nsecretManager:\n  provider: azure\n  vaultURL: my-vault\n",
+	} {
+		writeConfig(t, body)
+		if _, err := Load("", ""); err == nil || !strings.Contains(err.Error(), "secretManager") {
+			t.Errorf("%s: err = %v", name, err)
+		}
+	}
+
+	// A well-formed gcp and azure section both validate.
+	for name, body := range map[string]string{
+		"gcp":   "backend: secret-manager\nsecretManager:\n  provider: gcp\n  project: my-proj\n",
+		"azure": "backend: secret-manager\nsecretManager:\n  provider: azure\n  vaultURL: https://v.vault.azure.net/\n",
+	} {
+		writeConfig(t, body)
+		if _, err := Load("", ""); err != nil {
+			t.Errorf("%s: unexpected err = %v", name, err)
+		}
+	}
+}
+
 func TestPayloadS3(t *testing.T) {
 	isolate(t)
 
