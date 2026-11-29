@@ -107,6 +107,9 @@ type Client interface {
 	ListStoragePools(ctx context.Context) ([]string, error)
 	// VolumeExists reports whether a volume named vol exists in pool.
 	VolumeExists(ctx context.Context, pool, vol string) (bool, error)
+	// DeleteVolume deletes the volume named vol from pool. A missing volume (or
+	// pool) is not an error.
+	DeleteVolume(ctx context.Context, pool, vol string) error
 	// Close releases the connection to libvirtd.
 	Close() error
 }
@@ -213,6 +216,14 @@ func (c *lazyClient) VolumeExists(ctx context.Context, pool, vol string) (bool, 
 		return false, err
 	}
 	return r.VolumeExists(ctx, pool, vol)
+}
+
+func (c *lazyClient) DeleteVolume(ctx context.Context, pool, vol string) error {
+	r, err := c.get()
+	if err != nil {
+		return err
+	}
+	return r.DeleteVolume(ctx, pool, vol)
 }
 
 func (c *lazyClient) Close() error {

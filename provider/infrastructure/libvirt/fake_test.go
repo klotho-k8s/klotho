@@ -111,4 +111,9 @@ func (f *fakeClient) VolumeExists(_ context.Context, pool, vol string) (bool, er
 	return f.volumes[pool+"/"+vol], nil
 }
 
+func (f *fakeClient) DeleteVolume(_ context.Context, pool, vol string) error {
+	delete(f.volumes, pool+"/"+vol)
+	return nil
+}
+
 func (f *fakeClient) Close() error { return nil }

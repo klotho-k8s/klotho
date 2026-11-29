@@ -40,8 +40,8 @@ inside)
 | Proxmox | CAPMOX | by name | kube-vip / user-supplied | ✅ | ✅ | 🧹 LXC sidecar | Proxmox VE 9.x home lab |
 | Docker | CAPD | by name + label | — (local) | ✅ | ✅ | 🧹 cleanup container + `--watch` | podman (Windows/WSL) |
 | AWS | CAPA | by tag (no pre-set id) | $0 option (LB disabled) | ✅ | ✅ create / ⚠️ delete | ⚠️ reaches zero, not hands-off | AWS account |
-| Hyper-V | CAPHV | by name | node-zero IP | ✅ | ✅ create → pivot → clean delete | 🧹 host-side finisher (daemon untouched) | Windows 11, single node |
-| libvirt / KVM | CAPLV | by name | node-zero IP | ✅ | ✅ create → pivot → clean delete | 🧹 destroy + undefine (libvirtd external, no sidecar) | WSL2 nested KVM |
+| Hyper-V | CAPHV | by name | node-zero IP | ✅ | ✅ create → pivot → clean delete | 🧹 `klotho cleanup` host-side finisher: VMs, VHDX, ISO; BYO switch/image denylisted (daemon untouched); finisher proven live | Windows 11, single node |
+| libvirt / KVM | CAPLV | by name | node-zero IP | ✅ | ✅ create → pivot → clean delete | 🧹 `klotho cleanup` host-side finisher: domains + volumes; BYO pool/image/network denylisted (no sidecar); finisher proven live | WSL2 nested KVM |
 | Linode | CAPL | by `providerID` | $0 option (NodeBalancer optional) | ✅ | 🟡 live run pending | 🚧 finisher TODO | — |
 | GCP | CAPG | by name | managed LB (forced) | ✅ | 🟡 **help wanted** | 🚧 finisher TODO | — |
 | Hetzner | CAPH | by name (no pre-set id) | $0 option (LB disabled) | ✅ | 🟡 **help wanted** | 🚧 finisher TODO | — |
@@ -49,7 +49,7 @@ inside)
 | OpenStack | CAPO | by name | $0 option (floating IP, no Octavia) | ✅ | 🟡 **help wanted** | 🚧 finisher TODO | — |
 | Azure | CAPZ | by name (pre-set ok) | internal LB (forced) | ✅ | 🟡 **help wanted** | 🚧 finisher TODO | — |
 | OCI | CAPOCI | by display-name + freeform tags | managed NLB skippable / user-supplied | ✅ | 🟡 **help wanted** | 🚧 finisher TODO | — |
-| Apple `vz` | CAPVZ | by name / `providerID` | node-zero IP | ✅ adapter | 🟡 awaiting Mac run | 🧹 daemon finisher (no deadlock) | macOS / Apple Silicon |
+| Apple `vz` | CAPVZ | by name / `providerID` | node-zero IP | ✅ adapter | 🟡 awaiting Mac run | 🧹 `klotho cleanup` daemon finisher (no deadlock); unit-tested, **live finisher run deferred (needs an Apple-Silicon Mac)** | macOS / Apple Silicon |
 | vSphere | CAPV | by `providerID` | kube-vip / user-supplied | ✅ | 🟡 **help wanted** | 🧹 govmomi external finisher (no sidecar) | — |
 
 ## The teardown finisher (`klotho cleanup`)
