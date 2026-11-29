@@ -978,10 +978,12 @@ type Proxmox struct {
 	MemoryMiB  int             `json:"memoryMiB,omitempty"`
 	VMIDRange  []int           `json:"vmidRange,omitempty"`
 	Pool       string          `json:"pool,omitempty"`
-	// Sidecar tunes the token-only Alpine LXC that a default (fire-and-forget)
-	// delete launches to finish a cluster's teardown after klotho exits. Every
-	// field is optional; the zero value is fully defaulted. Use `klotho delete
-	// --watch` to sweep in-process instead of launching a sidecar.
+	// Sidecar tunes the cleanup sidecar: the unprivileged Alpine LXC create
+	// provisions next to a cluster and a default (fire-and-forget) delete
+	// starts to run `klotho cleanup` after klotho exits. Every field is
+	// optional; the zero value is fully defaulted on a linux/amd64 host (other
+	// hosts set klothoBinary). Use `klotho delete --watch` to sweep in-process
+	// instead.
 	Sidecar ProxmoxSidecar `json:"sidecar,omitempty"`
 }
 
@@ -1035,8 +1037,19 @@ type VSphere struct {
 	SSHAuthorizedKey string `json:"sshAuthorizedKey,omitempty"`
 }
 
-// ProxmoxSidecar tunes the deletion sidecar. See proxmox.SidecarConfig.
+// ProxmoxSidecar tunes the cleanup sidecar, the unprivileged Alpine LXC that
+// runs `klotho cleanup` for a cluster after klotho exits. See
+// proxmox.SidecarConfig.
 type ProxmoxSidecar struct {
+	// KlothoBinary is the path of the linux/amd64 klotho binary baked into the
+	// sidecar (a static build: GOOS=linux GOARCH=amd64 CGO_ENABLED=0). Empty
+	// means the running executable when the host is linux/amd64; on any other
+	// host it must be set for a sidecar to be provisioned.
+	KlothoBinary string `json:"klothoBinary,omitempty"`
+	// Denylist names bring-your-own resources the finisher must never delete,
+	// by id ("vm:120", "iso:local:iso/x.iso"), even when they carry the
+	// cluster's tag.
+	Denylist []string `json:"denylist,omitempty"`
 	// TemplateStorage receives the one-shot Alpine template and the sidecar's
 	// rootfs. Empty auto-selects an active vztmpl- and rootdir-capable storage.
 	TemplateStorage string `json:"templateStorage,omitempty"`
@@ -1056,20 +1069,13 @@ type ProxmoxSidecar struct {
 	IP      string `json:"ip,omitempty"`
 	Gateway string `json:"gateway,omitempty"`
 	DNS     string `json:"dns,omitempty"`
-	// CurlURL/CurlSHA256 and JqURL/JqSHA256 override the static curl and jq
-	// binaries klotho bakes into the sidecar so the sweep needs no package
-	// install and no internet. Empty means pinned defaults; set a URL with its
-	// SHA-256.
-	CurlURL    string `json:"curlUrl,omitempty"`
-	CurlSHA256 string `json:"curlSha256,omitempty"`
-	JqURL      string `json:"jqUrl,omitempty"`
-	JqSHA256   string `json:"jqSha256,omitempty"`
 	// AlpineRootfsURL and AlpineRootfsSHA256 override the Alpine minirootfs
-	// klotho fetches and bakes the sweep into. Set both together.
+	// klotho fetches and bakes the finisher into. Set both together.
 	AlpineRootfsURL    string `json:"alpineRootfsUrl,omitempty"`
 	AlpineRootfsSHA256 string `json:"alpineRootfsSha256,omitempty"`
-	// TokenTTL bounds the scoped token minted for the sidecar, as a Go
-	// duration (for example "30m"). Empty means a built-in default.
+	// TokenTTL bounds the sidecar's scoped token once a delete has started
+	// it, as a Go duration (for example "30m"). Empty means a built-in
+	// default.
 	TokenTTL string `json:"tokenTtl,omitempty"`
 	// MemoryMiB sizes the sidecar container. Zero means a small default.
 	MemoryMiB int `json:"memoryMiB,omitempty"`

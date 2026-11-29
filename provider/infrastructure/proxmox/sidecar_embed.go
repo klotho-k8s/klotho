@@ -2,9 +2,9 @@ package proxmox
 
 import _ "embed"
 
-// sweepScript is the deletion sidecar's boot script, baked into the throwaway
-// Alpine LXC the sidecar runs as. See sidecar_script.sh and
-// LaunchDeletionSidecar.
+// sidecarInitScript is the cleanup sidecar's init shim, baked into the
+// throwaway Alpine LXC: it brings the network up and runs
+// `klotho cleanup --from-payload`. See sidecar_init.sh and sidecar.go.
 //
-//go:embed sidecar_script.sh
-var sweepScript []byte
+//go:embed sidecar_init.sh
+var sidecarInitScript []byte

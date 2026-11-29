@@ -87,6 +87,17 @@ type fake struct {
 	// sidecar's fallback to the cluster token).
 	lxcCreates     []map[string]string
 	tokenCreateErr error
+	// tokens holds the API tokens of the fake's one user, keyed by token name,
+	// with the expire value last set; acls records every PUT /access/acl as
+	// "<path> <roles> <tokens>".
+	tokens map[string]int64
+	acls   []string
+	// templates keeps every vztmpl ever uploaded, even after it is deleted,
+	// so a test can inspect a one-shot template the provider dropped again.
+	templates map[string][]byte
+	// listHook, when set, runs under the lock on every /cluster/resources
+	// listing; a test uses it to play Cluster API deleting VMs over time.
+	listHook func()
 
 	srv    *httptest.Server
 	client *gp.Client
@@ -257,6 +268,9 @@ func (f *fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		q.ok(strconv.Itoa(f.nextID))
 	case path == "/cluster/resources" && r.Method == "GET":
+		if f.listHook != nil {
+			f.listHook()
+		}
 		q.clusterResources(query.Get("type"))
 	case path == "/pools/" && r.Method == "GET":
 		id := query.Get("poolid")
@@ -267,6 +281,23 @@ func (f *fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		q.ok([]map[string]any{{"poolid": id, "comment": ""}})
 	case len(parts) == 5 && parts[0] == "access" && parts[1] == "users" && parts[3] == "token" && r.Method == "POST":
 		q.createToken(parts[2], parts[4], body)
+	case len(parts) == 5 && parts[0] == "access" && parts[1] == "users" && parts[3] == "token":
+		q.token(parts[2], parts[4], body)
+	case len(parts) == 4 && parts[0] == "access" && parts[1] == "users" && parts[3] == "token" && r.Method == "GET":
+		out := []map[string]any{}
+		for name, exp := range f.tokens {
+			out = append(out, map[string]any{"tokenid": name, "expire": exp, "privsep": 1})
+		}
+		q.ok(out)
+	case path == "/access/acl" && r.Method == "PUT":
+		args := map[string]any{}
+		_ = jsonDecode(body, &args)
+		if err := f.record("acl %v %v %v", args["path"], args["roles"], args["tokens"]); err != nil {
+			q.fail(500, err.Error())
+			return
+		}
+		f.acls = append(f.acls, fmt.Sprintf("%v %v %v", args["path"], args["roles"], args["tokens"]))
+		q.ok(nil)
 	case len(parts) >= 3 && parts[0] == "nodes":
 		q.node(parts[1], parts[2:], body)
 	default:
@@ -286,11 +317,55 @@ func (q *request) createToken(userID, tokenID string, _ []byte) {
 		q.fail(403, f.tokenCreateErr.Error())
 		return
 	}
+	if _, exists := f.tokens[tokenID]; exists {
+		q.fail(400, fmt.Sprintf("Token '%s' already exists", tokenID))
+		return
+	}
+	if f.tokens == nil {
+		f.tokens = map[string]int64{}
+	}
+	f.tokens[tokenID] = 0
 	q.ok(map[string]any{
 		"full-tokenid": userID + "!" + tokenID,
 		"value":        "minted-secret-0000",
-		"info":         map[string]any{"privsep": "0"},
+		"info":         map[string]any{"privsep": "1"},
 	})
+}
+
+// token emulates GET, PUT and DELETE of /access/users/{userid}/token/{tokenid}.
+func (q *request) token(userID, tokenID string, body []byte) {
+	f := q.f
+	exp, exists := f.tokens[tokenID]
+	switch q.r.Method {
+	case "GET":
+		if !exists {
+			q.fail(500, fmt.Sprintf("no such token '%s' for user '%s'", tokenID, userID))
+			return
+		}
+		q.ok(map[string]any{"tokenid": tokenID, "expire": exp, "privsep": 1})
+	case "PUT":
+		if !exists {
+			q.fail(500, fmt.Sprintf("no such token '%s' for user '%s'", tokenID, userID))
+			return
+		}
+		args := map[string]string{}
+		_ = jsonDecode(body, &args)
+		_ = f.record("update-token %s!%s expire=%s", userID, tokenID, args["expire"])
+		if e, err := strconv.ParseInt(args["expire"], 10, 64); err == nil {
+			f.tokens[tokenID] = e
+		}
+		q.ok(nil)
+	case "DELETE":
+		_ = f.record("delete-token %s!%s", userID, tokenID)
+		if !exists {
+			q.fail(500, fmt.Sprintf("no such token '%s' for user '%s'", tokenID, userID))
+			return
+		}
+		delete(f.tokens, tokenID)
+		q.ok(nil)
+	default:
+		http.Error(q.w, "no route: "+q.r.Method+" "+q.r.URL.Path, http.StatusNotImplemented)
+	}
 }
 
 func (q *request) clusterResources(kind string) {
@@ -354,7 +429,22 @@ func (q *request) node(node string, rest []string, body []byte) {
 		}
 		args["node"] = node
 		f.lxcCreates = append(f.lxcCreates, args)
+		// The container joins the model so it is listed by /cluster/resources
+		// (type lxc) and answers the lxc status routes.
+		vmid, _ := strconv.Atoi(args["vmid"])
+		status := "stopped"
+		if args["start"] == "1" {
+			status = "running"
+		}
+		f.vms = append(f.vms, vmRes{ID: fmt.Sprintf("lxc/%d", vmid), Type: "lxc", VMID: vmid, Name: args["hostname"], Node: node, Status: status, Tags: parseTags(args["tags"])})
 		q.ok(fakeUPID)
+	case len(rest) >= 2 && rest[0] == "lxc":
+		vmid, err := strconv.Atoi(rest[1])
+		if err != nil {
+			q.fail(400, "Parameter verification failed. (vmid)")
+			return
+		}
+		q.lxc(node, vmid, rest[2:])
 	case len(rest) >= 2 && rest[0] == "qemu":
 		vmid, err := strconv.Atoi(rest[1])
 		if err != nil {
@@ -362,6 +452,56 @@ func (q *request) node(node string, rest []string, body []byte) {
 			return
 		}
 		q.qemu(node, vmid, rest[2:], body)
+	default:
+		http.Error(q.w, "no route: "+r.Method+" "+r.URL.Path, http.StatusNotImplemented)
+	}
+}
+
+// lxc emulates the container routes the provider uses: status/current and
+// config (Ping), status/start, status/stop, and DELETE (with force stopping a
+// running container first, as Proxmox does).
+func (q *request) lxc(node string, vmid int, rest []string) {
+	f, r := q.f, q.r
+	action := strings.Join(rest, "/")
+	v := f.find(vmid)
+	if v == nil || v.Node != node || v.Type != "lxc" {
+		q.fail(500, fmt.Sprintf("Configuration file 'nodes/%s/lxc/%d.conf' does not exist", node, vmid))
+		return
+	}
+	switch {
+	case action == "status/current" && r.Method == "GET":
+		q.ok(map[string]any{"vmid": vmid, "name": v.Name, "status": v.Status, "tags": strings.Join(v.Tags, ";")})
+	case action == "config" && r.Method == "GET":
+		q.ok(map[string]any{"hostname": v.Name, "tags": strings.Join(v.Tags, ";"), "unprivileged": 1})
+	case (action == "status/start" || action == "status/stop") && r.Method == "POST":
+		op, status := "lxc-start", "running"
+		if action == "status/stop" {
+			op, status = "lxc-stop", "stopped"
+		}
+		if err := f.record("%s %d", op, vmid); err != nil {
+			q.fail(500, err.Error())
+			return
+		}
+		v.Status = status
+		q.ok(fakeUPID)
+	case action == "" && r.Method == "DELETE":
+		force := r.URL.Query().Get("force") == "1"
+		if err := f.record("delete-lxc %d force=%v", vmid, force); err != nil {
+			q.fail(500, err.Error())
+			return
+		}
+		if v.Status == "running" && !force {
+			q.fail(500, fmt.Sprintf("fake: CT %d is running", vmid))
+			return
+		}
+		out := f.vms[:0]
+		for _, x := range f.vms {
+			if x.VMID != vmid {
+				out = append(out, x)
+			}
+		}
+		f.vms = out
+		q.ok(fakeUPID)
 	default:
 		http.Error(q.w, "no route: "+r.Method+" "+r.URL.Path, http.StatusNotImplemented)
 	}
@@ -410,6 +550,12 @@ func (q *request) storage(node, storage string, rest []string, body []byte) {
 			return
 		}
 		f.uploads[volid] = data
+		if content == "vztmpl" {
+			if f.templates == nil {
+				f.templates = map[string][]byte{}
+			}
+			f.templates[volid] = data
+		}
 		f.volumes[key] = append(f.volumes[key], volRes{VolID: volid, Size: uint64(len(data))})
 		q.ok(fakeUPID)
 	default:

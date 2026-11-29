@@ -84,10 +84,49 @@ that have not opted in keep their existing `Teardown` path.
 ### Proxmox (CAPMOX) — reference implementation
 Adopts the running node-zero VM by name (no duplicate clone, no power cycle). Talks to the
 Proxmox API through [go-proxmox](https://github.com/luthermonson/go-proxmox) with a
-least-privilege API token (not root). Teardown is a tiny unprivileged Alpine LXC sidecar
-that outlives the cluster and finishes the destroy the in-cluster controller can't. This is
-the most exercised path — multiple clean create/delete cycles on a live Proxmox VE 9.x
-cluster.
+least-privilege API token (not root). This is the most exercised path — multiple clean
+create/delete cycles on a live Proxmox VE 9.x cluster.
+
+**Teardown finisher.** The finisher is `klotho cleanup`, one Go code path that reclaims
+what klotho and CAPMOX created for a cluster from outside it (`klotho cleanup <name>` from
+any host, or `klotho cleanup --from-payload <file>`); the Proxmox provider supplies only
+the `cleanup.Driver` (enumerate with gate evidence, delete, exists). On Proxmox the host
+that runs it after klotho has exited is the **cleanup sidecar**: a tiny unprivileged Alpine
+LXC that `klotho create` provisions next to the cluster (stopped) carrying the klotho
+binary, the cluster's cleanup payload and a credential, and that a fire-and-forget
+`klotho delete` simply starts. Its init runs
+`klotho cleanup --from-payload /etc/klotho/cleanup.json --watch --yes`: it waits for the
+cluster API to stay gone, lets the VM set hold still (Cluster API has done what it can),
+then sweeps. No shell sweep. The state record stays flagged `deleting` until a
+`klotho cleanup <name>` from a host confirms zero residue (it finds nothing left and
+removes the record).
+
+- *Three gates, fail-safe.* A VM is destroyed only if it (1) carries the cluster tag
+  `klotho-<name>` (Proxmox's spelling of `klotho.io/cluster=<name>`), (2) is confirmed
+  owned — its name is the bootstrap VM's or derives from the cluster name the way CAPMOX
+  names machines (`<name>-...`), and (3) is not in the bring-your-own denylist
+  (`proxmox.sidecar.denylist`: VMIDs, VM names or volume IDs). Templates are never touched;
+  anything that fails a gate is kept and reported with the gate. Workers go before control
+  planes, then the bootstrap ISO (owned by its name), then stale sidecars, then the sidecar
+  itself.
+- *Scoped credential.* At create, klotho mints a privilege-separated API token for the
+  cluster whose only ACL is the sidecar's own container. At delete it widens that ACL to
+  exactly the VMs that pass the three gates, the storages their disks and the ISO live on,
+  and read access to the nodes involved, then bounds the token's lifetime
+  (`proxmox.sidecar.tokenTtl`, 30m). A VM the token cannot see is a VM it cannot delete. A
+  cluster token that cannot mint tokens falls back to baking itself in, as before.
+- *Who deletes the deleter.* The sidecar's last act is a force+purge destroy of its own
+  container over the API (permitted by the ACL on `/vms/<sidecar>`); Proxmox stops it and
+  removes rootfs and config. If that request never lands, the init shim powers the
+  container off and it stays behind tagged `klotho-sidecar`; `Teardown` sweeps every sidecar
+  carrying the cluster tag, so `klotho cleanup <name>` from a host removes it. The token
+  cannot delete itself — it expires on its own, and the next create of a same-named cluster
+  replaces it (dropping its ACLs). A cluster without a sidecar (older klotho, lost
+  container) gets one provisioned on demand at delete.
+- *Host requirement.* The sidecar needs a static linux/amd64 klotho build. On a linux/amd64
+  host klotho bakes itself in; elsewhere set `proxmox.sidecar.klothoBinary` to a
+  `GOOS=linux GOARCH=amd64 CGO_ENABLED=0` build, or use `klotho delete --watch`, which needs
+  no sidecar. The one-shot template is dropped right after the container is created.
 
 ### Docker (CAPD)
 Uses the real upstream CAPD controller (klotho binds the Docker socket into it); the only

@@ -167,6 +167,15 @@ type (
 	MachineTemplateTagger interface {
 		TagMachineTemplates(objs []*unstructured.Unstructured, tag string) error
 	}
+	// SidecarProvisioner is implemented by infrastructure providers whose
+	// teardown finisher runs on a host inside the infrastructure that must
+	// exist before the cluster is deleted (Proxmox's cleanup sidecar LXC).
+	// Create calls it once the bootstrap node is running and the state is
+	// saved; a failure is logged, not fatal, since the delete can provision
+	// the host on demand or run --watch instead.
+	SidecarProvisioner interface {
+		ProvisionCleanupSidecar(ctx context.Context, state *cluster.State) error
+	}
 )
 
 func tagFor(infra infrastructure.Provider, name string) string {
@@ -376,6 +385,16 @@ func Create(ctx context.Context, deps Deps, req CreateRequest) (_ *cluster.State
 	}
 	g.committed = true
 	log.Info("bootstrap node running; state saved", "node", node.Name, "id", node.ID, "addresses", node.Addresses)
+
+	// Provision the teardown finisher's host now, while nothing is being
+	// deleted: a provider that finishes a delete from inside its own
+	// infrastructure wants that host in place before the cluster exists.
+	if sp, ok := deps.Infra.(SidecarProvisioner); ok {
+		log.Info("provisioning the cleanup sidecar")
+		if err := sp.ProvisionCleanupSidecar(ctx, st); err != nil {
+			log.Warn("cleanup sidecar not provisioned; a fire-and-forget delete will provision one on demand, or use `klotho delete --watch`", "err", err)
+		}
+	}
 
 	if err := converge(ctx, deps, req, st, creds, bundle, kcp, providerObjs); err != nil {
 		return st, fmt.Errorf("%w (the state is saved and the node is running; \"klotho delete %s\" removes everything)", err, name)

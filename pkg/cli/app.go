@@ -454,18 +454,17 @@ func (a *app) infra(provider string) (infrastructure.Provider, error) {
 			}
 			pc.CACert = pem
 		}
+		pc.Logger = a.log
 		s := p.Sidecar
 		pc.Sidecar = proxmoxprovider.SidecarConfig{
+			KlothoBinary:       config.Expand(s.KlothoBinary),
+			Denylist:           s.Denylist,
 			TemplateStorage:    s.TemplateStorage,
 			RootfsStorage:      s.RootfsStorage,
 			Bridge:             s.Bridge,
 			IP:                 s.IP,
 			Gateway:            s.Gateway,
 			DNS:                s.DNS,
-			CurlURL:            s.CurlURL,
-			CurlSHA256:         s.CurlSHA256,
-			JqURL:              s.JqURL,
-			JqSHA256:           s.JqSHA256,
 			AlpineRootfsURL:    s.AlpineRootfsURL,
 			AlpineRootfsSHA256: s.AlpineRootfsSHA256,
 			MemoryMiB:          s.MemoryMiB,
