@@ -141,6 +141,9 @@ type Summary struct {
 	Endpoint     cluster.Endpoint `json:"endpoint"`
 	CreatedAt    time.Time        `json:"createdAt"`
 	Reserved     bool             `json:"reserved,omitempty"`
+	// Teardown is the delete phase ("deleting", "unreclaimed") of a record whose
+	// delete has begun but whose cleanup is not confirmed complete.
+	Teardown string `json:"teardown,omitempty"`
 	// Error is set when the record could not be read; the other fields
 	// except Name are then empty.
 	Error string `json:"error,omitempty"`
@@ -167,7 +170,12 @@ func List(ctx context.Context, deps Deps) ([]Summary, error) {
 			out = append(out, Summary{Name: n, Error: err.Error()})
 			continue
 		}
+		var phase string
+		if st.Teardown != nil {
+			phase = st.Teardown.Phase
+		}
 		out = append(out, Summary{
+			Teardown:     phase,
 			Name:         n,
 			Provider:     st.Spec.Provider,
 			ControlPlane: st.Spec.ControlPlane,
@@ -269,6 +277,9 @@ func Delete(ctx context.Context, deps Deps, name string, opts DeleteOptions) err
 			return err
 		}
 	}
+	// A finisher-capable provider keeps the record, flagged deleting, until the
+	// finisher confirms zero residue.
+	markDeleting(ctx, deps, st, log)
 	if opts.Force {
 		return deleteDirect(ctx, deps, name, st, plan, log)
 	}

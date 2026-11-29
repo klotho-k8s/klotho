@@ -38,11 +38,30 @@ type Runtime interface {
 	// RunNetworkRemove removes a Docker network; a missing network, or one still
 	// in use, is not an error (the shared network simply stays).
 	RemoveNetwork(ctx context.Context, name string) error
+	// InspectNetwork returns a network's labels and the names of the containers
+	// attached to it (running or not), or ok=false when it is absent. The
+	// finisher uses it to confirm klotho created a network (ManagedLabelKey) and
+	// that nothing outside the cluster still uses it.
+	InspectNetwork(ctx context.Context, name string) (n Network, ok bool, err error)
+	// VolumeExists reports whether a volume is present.
+	VolumeExists(ctx context.Context, name string) (bool, error)
 	// RunCleanup launches the detached, self-removing deletion cleanup container
 	// (see cleanup.go). It mounts the host runtime socket so the container can
 	// finish the teardown over the API after klotho exits, and returns its ID
 	// once it is running.
 	RunCleanup(ctx context.Context, opts CleanupOpts) (id string, err error)
+}
+
+// ManagedLabelKey labels a network klotho created (EnsureNetwork), so the
+// finisher can tell it from a pre-existing network that belongs to the user.
+const ManagedLabelKey = "klotho.io/managed"
+
+// Network is what InspectNetwork reports.
+type Network struct {
+	Name   string
+	Labels map[string]string
+	// Containers are the names of the containers attached to the network.
+	Containers []string
 }
 
 // CleanupOpts describes the deletion cleanup container to launch.

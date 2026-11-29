@@ -236,6 +236,9 @@ func Create(ctx context.Context, deps Deps, req CreateRequest) (_ *cluster.State
 		return nil, fmt.Errorf("preparing infrastructure: %w", err)
 	}
 	g.prepared(prepared)
+	// The teardown record rides with every snapshot, so a failed create that
+	// kept a record still carries what the finisher needs.
+	g.snapshot.Cleanup = BuildCleanupPayload(g.snapshot, deps.Infra)
 	log.Info("endpoint", "host", prepared.Endpoint.Host, "port", prepared.Endpoint.Port)
 	clientEP := prepared.Endpoint
 	if prepared.ClientEndpoint.Host != "" {
@@ -274,6 +277,7 @@ func Create(ctx context.Context, deps Deps, req CreateRequest) (_ *cluster.State
 		CreatedAt:      g.snapshot.CreatedAt,
 		Resources:      append([]cluster.Resource(nil), prepared.Created...),
 	}
+	st.Cleanup = BuildCleanupPayload(st, deps.Infra)
 	g.snapshot = st
 
 	clusterObj, err := generate.FindOne(bundle, generate.ClusterGroup, "Cluster")
@@ -362,6 +366,7 @@ func Create(ctx context.Context, deps Deps, req CreateRequest) (_ *cluster.State
 		}
 	}
 
+	st.Cleanup = BuildCleanupPayload(st, deps.Infra) // the endpoint may have been retargeted
 	rec, err := deps.Codec.Seal(st)
 	if err != nil {
 		return nil, fmt.Errorf("sealing state: %w", err)

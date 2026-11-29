@@ -55,6 +55,7 @@ func New(info BuildInfo) *cli.Command {
 			newCreateCommand(),
 			newUpgradeCommand(),
 			newDeleteCommand(),
+			newCleanupCommand(),
 			newPauseCommand(),
 			newUnpauseCommand(),
 			newListCommand(),
