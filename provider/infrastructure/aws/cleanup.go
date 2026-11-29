@@ -343,7 +343,7 @@ func candidateFor(f found, clusterName, payloadClusterValue string, plannedByKlo
 
 // Delete implements cleanup.Driver. Already-gone is success; a dependency
 // violation (the thing it depends on is still going) is retried.
-func (d *finisherDriver) Delete(ctx context.Context, pl cleanup.Payload, c cleanup.Candidate) error {
+func (d *finisherDriver) Delete(ctx context.Context, _ cleanup.Payload, c cleanup.Candidate) error {
 	if c.Kind == ResourceKindSecurityGroup && !d.released {
 		d.released = true
 		if len(d.sgs) > 0 {
