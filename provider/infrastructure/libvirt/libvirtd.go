@@ -286,6 +286,28 @@ func (c *libvirtdClient) VolumeExists(_ context.Context, pool, vol string) (bool
 	return true, nil
 }
 
+func (c *libvirtdClient) DeleteVolume(_ context.Context, pool, vol string) error {
+	p, err := c.l.StoragePoolLookupByName(pool)
+	if err != nil {
+		if isNotFound(err) {
+			return nil
+		}
+		return errorf("looking up storage pool %q: %w", pool, err)
+	}
+	_ = c.l.StoragePoolRefresh(p, 0)
+	v, err := c.l.StorageVolLookupByName(p, vol)
+	if err != nil {
+		if isNotFound(err) {
+			return nil
+		}
+		return errorf("looking up volume %q in pool %q: %w", vol, pool, err)
+	}
+	if err := c.l.StorageVolDelete(v, 0); err != nil && !isNotFound(err) {
+		return errorf("deleting volume %q in pool %q: %w", vol, pool, err)
+	}
+	return nil
+}
+
 func (c *libvirtdClient) domainXML(dom golibvirt.Domain) string {
 	x, err := c.l.DomainGetXMLDesc(dom, 0)
 	if err != nil {
