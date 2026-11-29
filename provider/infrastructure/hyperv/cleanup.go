@@ -77,7 +77,10 @@ func (p *Provider) EnrichCleanupPayload(state *cluster.State, base cleanup.Paylo
 	}
 	base.Denylist = append(base.Denylist, r.Switch)
 	if r.Image != "" {
-		base.Denylist = append(base.Denylist, r.Image, filepath.Base(r.Image))
+		// Split on either separator: the image path is a Windows path, but this
+		// may be built on a host whose filepath does not treat "\" as one.
+		name := r.Image[strings.LastIndexAny(r.Image, `\/`)+1:]
+		base.Denylist = append(base.Denylist, r.Image, name)
 	}
 	return base
 }
