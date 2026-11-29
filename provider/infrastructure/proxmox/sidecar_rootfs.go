@@ -9,91 +9,32 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"path"
 	"sort"
-	"strconv"
 	"strings"
 )
 
-// Environment variables the baked sweep reads from sweepEnvPath. They carry
-// everything the sidecar needs to finish a cluster's teardown and remove
-// itself, including the API credential.
+// Environment variables the init shim reads from sidecarEnvPath for the
+// static network the shim brings eth0 up with. Unset means the shim falls
+// back to requesting a DHCP lease. The Proxmox connection travels in the same
+// file under klotho's own configuration variables (KLOTHO_PROXMOX_*).
 const (
-	envURL             = "KLOTHO_PVE_URL"
-	envToken           = "KLOTHO_PVE_TOKEN"
-	envSecret          = "KLOTHO_PVE_SECRET"
-	envInsecure        = "KLOTHO_PVE_INSECURE"
-	envClusterTag      = "KLOTHO_CLUSTER_TAG"
-	envSelfNode        = "KLOTHO_SELF_NODE"
-	envSelfVMID        = "KLOTHO_SELF_VMID"
-	envISOVolids       = "KLOTHO_ISO_VOLIDS"
-	envTemplateVolid   = "KLOTHO_TEMPLATE_VOLID"
-	envTemplateStorage = "KLOTHO_TEMPLATE_STORAGE"
-	envPollSeconds     = "KLOTHO_POLL_SECONDS"
-	envMaxWaitSeconds  = "KLOTHO_MAX_WAIT_SECONDS"
-	// Static network the baked init brings eth0 up with. Unset means the sweep
-	// falls back to requesting a DHCP lease.
 	envNetIP     = "KLOTHO_NET_IP"
 	envNetPrefix = "KLOTHO_NET_PREFIX"
 	envNetGW     = "KLOTHO_NET_GW"
 	envNetDNS    = "KLOTHO_NET_DNS"
 )
 
-// Sweep pacing baked into the sidecar: how often it re-checks the cluster's
-// VMs while waiting for Cluster API, and the absolute cap after which it sweeps
-// whatever remains regardless.
-const (
-	sweepPollSeconds    = 15
-	sweepMaxWaitSeconds = 30 * 60
-)
-
-// sweepParams is what sweepEnv turns into the baked environment.
-type sweepParams struct {
-	clusterName   string
-	node          string
-	selfVMID      int
-	tokenID       string
-	secret        string
-	isoVolids     []string
-	rootfsStorage string
-	net           sidecarNet
+// rootfsFile is one file baked into the sidecar's rootfs.
+type rootfsFile struct {
+	path string // tar entry name, no leading slash
+	mode int64
+	data []byte
 }
 
-// sweepEnv renders the environment the sidecar sources. The template volid is
-// filled in by the caller after upload (envTemplateVolid), so it is left unset
-// here.
-func (p *Provider) sweepEnv(s sweepParams) map[string]string {
-	insecure := "0"
-	if p.cfg.Insecure {
-		insecure = "1"
-	}
-	env := map[string]string{
-		envURL:            p.cfg.URL,
-		envToken:          s.tokenID,
-		envSecret:         s.secret,
-		envInsecure:       insecure,
-		envClusterTag:     Tag(s.clusterName),
-		envSelfNode:       s.node,
-		envSelfVMID:       strconv.Itoa(s.selfVMID),
-		envISOVolids:      strings.Join(s.isoVolids, " "),
-		envPollSeconds:    strconv.Itoa(sweepPollSeconds),
-		envMaxWaitSeconds: strconv.Itoa(sweepMaxWaitSeconds),
-	}
-	// Static addressing the baked init applies to eth0; omitted for DHCP.
-	if s.net.static {
-		env[envNetIP] = s.net.ip
-		env[envNetPrefix] = strconv.Itoa(s.net.prefix)
-		if s.net.gateway != "" {
-			env[envNetGW] = s.net.gateway
-		}
-		if s.net.dns != "" {
-			env[envNetDNS] = s.net.dns
-		}
-	}
-	return env
-}
-
-// renderEnvFile renders env as shell-sourceable KEY='value' lines in a stable
-// order. Single quotes in values are escaped so the file is safe to source.
+// renderEnvFile renders env as shell-sourceable "export KEY='value'" lines in
+// a stable order. Single quotes in values are escaped so the file is safe to
+// source.
 func renderEnvFile(env map[string]string) []byte {
 	keys := make([]string, 0, len(env))
 	for k := range env {
@@ -102,6 +43,7 @@ func renderEnvFile(env map[string]string) []byte {
 	sort.Strings(keys)
 	var b strings.Builder
 	for _, k := range keys {
+		b.WriteString("export ")
 		b.WriteString(k)
 		b.WriteString("='")
 		b.WriteString(strings.ReplaceAll(env[k], "'", `'\''`))
@@ -110,57 +52,17 @@ func renderEnvFile(env map[string]string) []byte {
 	return []byte(b.String())
 }
 
-// buildSidecarTemplate builds the one-shot Alpine LXC template: it takes the
-// base minirootfs, bakes in the sweep script and the env file, and wires the
-// container's init to run the sweep once at boot. The result is a
+// buildSidecarTemplate builds the one-shot Alpine LXC template: the base
+// minirootfs with files baked in and the container's init wired to run the
+// shim (and so `klotho cleanup`) once at boot. The result is a
 // gzip-compressed tar ready to upload as a vztmpl.
-func (p *Provider) buildSidecarTemplate(ctx context.Context, env map[string]string) ([]byte, error) {
+func (p *Provider) buildSidecarTemplate(ctx context.Context, files []rootfsFile) ([]byte, error) {
 	base, err := p.alpineRootfs(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = base.Close() }()
-	curlBin, err := p.sidecarTool(ctx,
-		firstNonEmpty(p.cfg.Sidecar.CurlURL, DefaultSidecarCurlURL),
-		firstNonEmpty(p.cfg.Sidecar.CurlSHA256, DefaultSidecarCurlSHA256))
-	if err != nil {
-		return nil, fmt.Errorf("fetching the sidecar's curl: %w", err)
-	}
-	jqBin, err := p.sidecarTool(ctx,
-		firstNonEmpty(p.cfg.Sidecar.JqURL, DefaultSidecarJqURL),
-		firstNonEmpty(p.cfg.Sidecar.JqSHA256, DefaultSidecarJqSHA256))
-	if err != nil {
-		return nil, fmt.Errorf("fetching the sidecar's jq: %w", err)
-	}
-	// Normalize line endings: the script is embedded from the working tree and
-	// runs under BusyBox sh in the container, which rejects CRLF.
-	script := bytes.ReplaceAll(sweepScript, []byte("\r\n"), []byte("\n"))
-	return injectSweep(base, script, renderEnvFile(env), curlBin, jqBin)
-}
-
-// sidecarTool fetches a baked sidecar binary (curl or jq) and verifies its
-// digest when one is set. The toolSource hook lets tests supply stand-ins
-// without reaching the network.
-func (p *Provider) sidecarTool(ctx context.Context, url, sum string) ([]byte, error) {
-	if p.toolSource != nil {
-		return p.toolSource(ctx, url, sum)
-	}
-	body, err := sidecarHTTPGet(ctx, url)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = body.Close() }()
-	data, err := io.ReadAll(body)
-	if err != nil {
-		return nil, err
-	}
-	if sum != "" {
-		got := sha256.Sum256(data)
-		if hex.EncodeToString(got[:]) != strings.ToLower(sum) {
-			return nil, fmt.Errorf("proxmox: sidecar tool %s failed digest check", url)
-		}
-	}
-	return data, nil
+	return injectFiles(base, files)
 }
 
 // alpineRootfs returns the base minirootfs reader, from the injected source in
@@ -193,14 +95,15 @@ func (p *Provider) alpineRootfs(ctx context.Context) (io.ReadCloser, error) {
 }
 
 // inittabRunOnce is appended to the container's /etc/inittab so BusyBox init
-// runs the sweep exactly once at boot, logging to a file in the container.
-const inittabRunOnce = "::once:/" + sweepScriptPath + " > /var/log/klotho-sweep.log 2>&1\n"
+// runs the shim exactly once at boot, logging to a file in the container.
+const inittabRunOnce = "::once:/" + sidecarInitPath + " > /var/log/klotho-cleanup.log 2>&1\n"
 
-// injectSweep reads a gzip-compressed tar (the base rootfs) and returns a new
-// gzip-compressed tar with the sweep script and env file added and the init
-// wired to run the sweep once at boot. The whole archive is held in memory;
-// the Alpine minirootfs is a few megabytes.
-func injectSweep(base io.Reader, script, envFile, curlBin, jqBin []byte) ([]byte, error) {
+// injectFiles reads a gzip-compressed tar (the base rootfs) and returns a new
+// gzip-compressed tar with files added (and their parent directories ensured)
+// and the init wired to run the shim once at boot. The whole archive is held
+// in memory; the Alpine minirootfs is a few megabytes and the klotho binary a
+// few tens.
+func injectFiles(base io.Reader, files []rootfsFile) ([]byte, error) {
 	gzr, err := gzip.NewReader(base)
 	if err != nil {
 		return nil, fmt.Errorf("reading rootfs gzip: %w", err)
@@ -236,7 +139,7 @@ func injectSweep(base io.Reader, script, envFile, curlBin, jqBin []byte) ([]byte
 		}
 	}
 
-	// Wire the container's init to run the sweep once at boot. Done by index,
+	// Wire the container's init to run the shim once at boot. Done by index,
 	// not a retained pointer, so later appends that reallocate entries do not
 	// leave us editing a stale backing array.
 	if inittabIdx >= 0 {
@@ -245,30 +148,26 @@ func injectSweep(base io.Reader, script, envFile, curlBin, jqBin []byte) ([]byte
 		entries[inittabIdx].hdr.Size = int64(len(data))
 	} else {
 		// No inittab in the base: supply a minimal BusyBox-init one that runs
-		// the sweep and keeps the container alive long enough to finish.
+		// the shim and keeps the container alive long enough to finish.
 		data := []byte("::sysinit:/sbin/openrc sysinit\n" + inittabRunOnce)
 		entries = append(entries, entry{hdr: &tar.Header{Name: "etc/inittab", Typeflag: tar.TypeReg, Mode: 0o644, Size: int64(len(data))}, data: data})
 	}
 
-	// Our baked files. Written last so they override anything in the base.
-	// curl and jq are baked in statically linked, so the sweep needs no package
-	// install and no internet, only LAN reachability to the Proxmox API.
-	entries = append(entries,
-		entry{hdr: &tar.Header{Name: "etc/klotho", Typeflag: tar.TypeDir, Mode: 0o755}},
-		entry{hdr: &tar.Header{Name: sweepEnvPath, Typeflag: tar.TypeReg, Mode: 0o600, Size: int64(len(envFile))}, data: envFile},
-		entry{hdr: &tar.Header{Name: sweepScriptPath, Typeflag: tar.TypeReg, Mode: 0o755, Size: int64(len(script))}, data: script},
-		entry{hdr: &tar.Header{Name: "usr/local", Typeflag: tar.TypeDir, Mode: 0o755}},
-		entry{hdr: &tar.Header{Name: "usr/local/bin", Typeflag: tar.TypeDir, Mode: 0o755}},
-		entry{hdr: &tar.Header{Name: "usr/local/bin/curl", Typeflag: tar.TypeReg, Mode: 0o755, Size: int64(len(curlBin))}, data: curlBin},
-		entry{hdr: &tar.Header{Name: "usr/local/bin/jq", Typeflag: tar.TypeReg, Mode: 0o755, Size: int64(len(jqBin))}, data: jqBin},
-	)
+	// Our baked files, each with its parent directories, written last so they
+	// override anything in the base.
+	for _, f := range files {
+		for _, dir := range parentDirs(f.path) {
+			entries = append(entries, entry{hdr: &tar.Header{Name: dir, Typeflag: tar.TypeDir, Mode: 0o755}})
+		}
+		entries = append(entries, entry{hdr: &tar.Header{Name: f.path, Typeflag: tar.TypeReg, Mode: f.mode, Size: int64(len(f.data))}, data: f.data})
+	}
 
-	// Collapse duplicate paths, last writer winning: our baked dirs (etc/klotho,
-	// usr/local, usr/local/bin) may already exist in the base, which names them
-	// with a trailing slash ("usr/local/"). GNU tar tolerates duplicates, but a
-	// strict unpacker (containers/storage) treats "usr/local/" and "usr/local"
-	// as the same path and rejects the archive, so emit each path once (keyed
-	// without the trailing slash), keeping first-seen order.
+	// Collapse duplicate paths, last writer winning: our baked dirs may
+	// already exist in the base, which names them with a trailing slash
+	// ("usr/local/"). GNU tar tolerates duplicates, but a strict unpacker
+	// treats "usr/local/" and "usr/local" as the same path and rejects the
+	// archive, so emit each path once (keyed without the trailing slash),
+	// keeping first-seen order.
 	idx := make(map[string]int, len(entries))
 	deduped := entries[:0]
 	for _, e := range entries {
@@ -305,4 +204,14 @@ func injectSweep(base io.Reader, script, envFile, curlBin, jqBin []byte) ([]byte
 		return nil, err
 	}
 	return out.Bytes(), nil
+}
+
+// parentDirs lists the directories above a tar entry, outermost first
+// ("etc/klotho/x" -> ["etc", "etc/klotho"]).
+func parentDirs(p string) []string {
+	var dirs []string
+	for d := path.Dir(p); d != "." && d != "/" && d != ""; d = path.Dir(d) {
+		dirs = append([]string{d}, dirs...)
+	}
+	return dirs
 }

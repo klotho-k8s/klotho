@@ -27,6 +27,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"regexp"
 	"strings"
 	"sync"
@@ -126,18 +127,32 @@ type Config struct {
 	FullClone *bool
 	// Pool adds the VM to this existing resource pool. Empty means none.
 	Pool string
-	// Sidecar configures the token-only Alpine LXC that a default
-	// (fire-and-forget) delete launches to finish a cluster's teardown after
-	// klotho exits; see sidecar.go. The zero value is fully defaulted.
+	// Sidecar configures the cleanup sidecar: the unprivileged Alpine LXC
+	// create provisions next to a cluster and a default (fire-and-forget)
+	// delete starts to run `klotho cleanup` after klotho exits; see sidecar.go.
+	// The zero value is fully defaulted.
 	Sidecar SidecarConfig
 	// AgentTimeout bounds the wait for the guest agent to report an IPv4
 	// address. Zero means DefaultAgentTimeout.
 	AgentTimeout time.Duration
+	// Logger receives the provider's progress and warnings (the cleanup
+	// finisher's decisions, a sidecar that could not be provisioned). Nil
+	// discards them.
+	Logger *slog.Logger
 }
 
-// SidecarConfig tunes the deletion sidecar. Every field has a safe default, so
-// the zero value works; see the defaults in sidecar.go.
+// SidecarConfig tunes the cleanup sidecar. Every field has a safe default, so
+// the zero value works on a linux/amd64 host; see the defaults in sidecar.go.
 type SidecarConfig struct {
+	// KlothoBinary is the path of the linux/amd64 klotho binary baked into
+	// the sidecar (a static build: GOOS=linux GOARCH=amd64 CGO_ENABLED=0).
+	// Empty means this very executable when the host is linux/amd64; on any
+	// other host it must be set or no sidecar can be provisioned.
+	KlothoBinary string
+	// Denylist names bring-your-own resources the finisher must never delete,
+	// by id ("vm:120", "iso:local:iso/x.iso"), even when they carry the
+	// cluster's tag. It is written into the sidecar's CleanupPayload.
+	Denylist []string
 	// TemplateStorage receives the one-shot Alpine LXC template klotho builds
 	// and the sidecar container's rootfs. Empty means the first active storage
 	// on the node that allows, respectively, vztmpl and rootdir content.
@@ -158,25 +173,18 @@ type SidecarConfig struct {
 	IP      string
 	Gateway string
 	DNS     string
-	// CurlURL, CurlSHA256, JqURL and JqSHA256 override the static curl and jq
-	// binaries klotho bakes into the sidecar's rootfs so the sweep needs no
-	// package install and no internet, only LAN reachability to the Proxmox
-	// API. Empty means the pinned defaults; set a URL with its SHA-256.
-	CurlURL    string
-	CurlSHA256 string
-	JqURL      string
-	JqSHA256   string
 	// AlpineRootfsURL is the Alpine minirootfs tarball klotho fetches, bakes
-	// the sweep into, and uploads as a one-shot template. Empty means
+	// the finisher into, and uploads as a one-shot template. Empty means
 	// DefaultAlpineRootfsURL.
 	AlpineRootfsURL string
 	// AlpineRootfsSHA256 is the hex SHA-256 the fetched rootfs must match.
 	// Empty means DefaultAlpineRootfsSHA256 (paired with the default URL); set
 	// both together when overriding the mirror or version.
 	AlpineRootfsSHA256 string
-	// TokenTTL bounds the scoped API token klotho mints for the sidecar. Zero
-	// means DefaultSidecarTokenTTL. The token self-expires, so it is the
-	// sidecar's credential lifetime even when nothing cleans it up.
+	// TokenTTL bounds the sidecar's scoped API token once a delete has started
+	// it. Zero means DefaultSidecarTokenTTL. The token self-expires, so it is
+	// the credential's lifetime after the delete even when nothing cleans it
+	// up.
 	TokenTTL time.Duration
 	// MemoryMiB sizes the sidecar container. Zero means DefaultSidecarMemoryMiB.
 	MemoryMiB int
@@ -207,14 +215,25 @@ type Provider struct {
 	// drives it carries (see cloudInitDrives).
 	cloudInit map[int][]string
 
-	// rootfsSource overrides where the deletion sidecar's base Alpine
+	// rootfsSource overrides where the cleanup sidecar's base Alpine
 	// minirootfs comes from; nil fetches the configured tarball. Tests set it
 	// to supply a tiny in-memory rootfs.
 	rootfsSource func(ctx context.Context) (io.ReadCloser, error)
-	// toolSource overrides where the sidecar's baked curl and jq binaries come
-	// from; nil fetches (and verifies) the configured URL. Tests set it to
-	// supply tiny in-memory stand-ins without reaching the network.
-	toolSource func(ctx context.Context, url, sha256 string) ([]byte, error)
+	// binarySource overrides where the klotho binary baked into the sidecar
+	// comes from; nil reads the configured file or this executable. Tests set
+	// it to supply a tiny ELF stand-in.
+	binarySource func(ctx context.Context) ([]byte, error)
+	// cleanupPoll, when set, overrides the finisher's poll interval while it
+	// waits for Cluster API; tests set it to keep the wait short.
+	cleanupPoll time.Duration
+}
+
+// log returns the configured logger, or one that discards everything.
+func (p *Provider) log() *slog.Logger {
+	if p.cfg.Logger != nil {
+		return p.cfg.Logger
+	}
+	return slog.New(slog.DiscardHandler)
 }
 
 // New returns a provider talking to Proxmox through client, normally built

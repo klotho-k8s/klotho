@@ -12,10 +12,15 @@ import (
 	"github.com/klotho-k8s/klotho/provider/infrastructure"
 )
 
-// Resource kinds in a Plan.
+// Resource kinds in a Plan and a CleanupResult. The cleanup sidecar
+// (ResourceKindSidecar) is never part of a Plan: a watched delete counts a
+// Plan's resources down to zero while Cluster API works, and the sidecar
+// would never reach zero that way. Teardown and Cleanup sweep it by tag
+// instead.
 const (
-	ResourceKindVM  = "vm"
-	ResourceKindISO = "iso"
+	ResourceKindVM      = "vm"
+	ResourceKindISO     = "iso"
+	ResourceKindSidecar = "sidecar"
 )
 
 // Plan lists the cluster's VMs (every VM carrying Tag(cluster), including
@@ -96,16 +101,17 @@ func (p *Provider) Plan(ctx context.Context, state *cluster.State) (*infrastruct
 	return plan, nil
 }
 
-// Teardown removes the plan's VMs, then its ISOs. A running VM is stopped
-// (not shut down) first, and VMs are deleted with purge. A VM without the
-// cluster's tag, or an ISO not named after the cluster, is refused. Failures
-// do not stop the rest; they are returned together.
+// Teardown removes the plan's VMs, then its ISOs, then every cleanup sidecar
+// of the cluster (found by tag, never part of the plan). A running VM is
+// stopped (not shut down) first, and VMs are deleted with purge. A VM without
+// the cluster's tag, or an ISO not named after the cluster, is refused.
+// Failures do not stop the rest; they are returned together.
 func (p *Provider) Teardown(ctx context.Context, state *cluster.State, plan *infrastructure.Plan) error {
 	if state == nil || state.Spec.Name == "" {
 		return errorf("state has no cluster name")
 	}
 	if plan == nil {
-		return nil
+		plan = &infrastructure.Plan{}
 	}
 	tag := Tag(state.Spec.Name)
 	file := ISOName(state.Spec.Name)
@@ -158,6 +164,19 @@ func (p *Provider) Teardown(ctx context.Context, state *cluster.State, plan *inf
 		}
 		if err != nil {
 			errs = append(errs, fmt.Errorf("ISO %s on %s: %w", volid, node, err))
+		}
+	}
+
+	// The cluster's cleanup sidecars: a stopped one that was never needed (a
+	// watched or direct delete finished the teardown from here), or a stale
+	// one whose self-delete never landed.
+	sidecars, err := p.findSidecars(ctx, state.Spec.Name)
+	if err != nil {
+		errs = append(errs, fmt.Errorf("looking for cleanup sidecars: %w", err))
+	}
+	for _, sc := range sidecars {
+		if err := p.destroyContainer(ctx, sc.node, sc.vmid); err != nil {
+			errs = append(errs, fmt.Errorf("cleanup sidecar %d on %s: %w", sc.vmid, sc.node, err))
 		}
 	}
 	return errors.Join(errs...)

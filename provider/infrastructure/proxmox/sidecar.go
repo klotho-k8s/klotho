@@ -1,13 +1,17 @@
 package proxmox
 
 import (
+	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/netip"
+	"os"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,35 +23,74 @@ import (
 	"github.com/klotho-k8s/klotho/provider/infrastructure"
 )
 
-// Deletion-sidecar defaults. The sidecar is a short-lived, unprivileged Alpine
-// LXC klotho builds and starts so a fire-and-forget delete can finish a
-// cluster's teardown after klotho exits; see LaunchDeletionSidecar.
+// The teardown finisher on Proxmox.
+//
+// A self-managed cluster's Cluster API controllers run on the cluster itself,
+// so deleting the cluster kills them with the last control plane node and
+// strands whatever they had not removed yet. The finisher is `klotho cleanup`,
+// one Go code path that reclaims what klotho and the Cluster API Proxmox
+// provider created for a cluster from outside it (Cleanup, in cleanup.go). On
+// Proxmox the host that runs it after klotho has exited is an unprivileged
+// Alpine LXC, the cleanup sidecar: it carries the klotho binary, the cluster's
+// CleanupPayload and a credential scoped to the cluster, and its init runs
+// `klotho cleanup --from-payload /etc/klotho/cleanup.json` once at boot.
+//
+// Lifecycle:
+//
+//   - create: ProvisionCleanupSidecar builds the sidecar's rootfs (Alpine
+//     minirootfs + klotho + payload + credential), creates the container
+//     stopped on an online node, and drops the one-shot template again. The
+//     credential is a privilege-separated API token minted for the cluster
+//     whose only ACL at this point is its own container (plus read access to
+//     its node), so a stopped sidecar holds nothing it could misuse.
+//   - delete (fire-and-forget): LaunchDeletionSidecar widens the token's ACLs
+//     to exactly the cluster's VMs (every VM passing the three-gate rule) and
+//     the storages their disks and the bootstrap ISO live on, bounds the
+//     token's remaining lifetime, and starts the container. A cluster without
+//     a sidecar (created by an older klotho, or whose sidecar was lost) gets
+//     one provisioned on the spot.
+//   - inside: klotho cleanup waits for Cluster API to delete what it can,
+//     destroys what remains by the three-gate rule, frees the bootstrap ISO,
+//     and finally deletes its own container.
+//
+// Who deletes the deleter: the sidecar does, as its last act, with a
+// force+purge destroy of its own container over the API; Proxmox stops the
+// container (killing klotho mid-request) and removes its rootfs and config.
+// The token's ACL on /vms/<sidecar> is what permits it. If that request never
+// lands (an API outage at the wrong moment), the init shim powers the
+// container off and it stays behind, stopped and tagged klotho-sidecar:
+// Teardown sweeps every sidecar carrying the cluster's tag, so a later
+// `klotho cleanup <cluster>` from any host, or a same-named cluster's delete,
+// removes it. The token cannot delete itself (that needs User.Modify); it
+// expires on its own after SidecarConfig.TokenTTL, and the next create of a
+// cluster with the same name replaces it, which also drops its ACL entries.
+//
+// Scope of the credential, in Proxmox terms: PVEVMAdmin on /vms/<id> for the
+// sidecar and for each VM the finisher may destroy, PVEDatastoreAdmin on
+// /storage/<name> for the storages holding those VMs' disks and the bootstrap
+// ISO, and PVEAuditor on /nodes/<name> for the nodes involved (task status
+// reads). A VM the token cannot see is a VM it cannot delete. When the
+// cluster token cannot mint tokens at all (a least-privilege setup), the
+// sidecar carries the cluster token itself, as before, and the three-gate
+// rule is the only limit.
 const (
-	// DefaultAlpineRootfsURL is the Alpine minirootfs klotho fetches, bakes the
-	// sweep into, and uploads as a one-shot container template. It is an
+	// DefaultAlpineRootfsURL is the Alpine minirootfs klotho fetches, bakes
+	// the finisher into, and uploads as a one-shot container template. It is an
 	// official Alpine release tarball served over HTTPS.
 	DefaultAlpineRootfsURL = "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/alpine-minirootfs-3.21.3-x86_64.tar.gz"
 	// DefaultAlpineRootfsSHA256 is empty: the default path trusts HTTPS to the
 	// official mirror and does not verify a pinned digest, so a mirror bump
-	// does not wedge delete. Pin SidecarConfig.AlpineRootfsSHA256 (with a
+	// does not wedge create. Pin SidecarConfig.AlpineRootfsSHA256 (with a
 	// matching URL) to require verification.
 	DefaultAlpineRootfsSHA256 = ""
-	// DefaultSidecarCurlURL and DefaultSidecarJqURL are the statically linked
-	// curl and jq binaries klotho bakes into the sidecar's rootfs, so the sweep
-	// runs over the Proxmox API with no package install and no internet, only
-	// LAN reachability. Both are immutable GitHub release assets, so the
-	// digests below are pinned: baking an executable into the sweep warrants
-	// verifying it, and an immutable asset cannot wedge delete by changing.
-	DefaultSidecarCurlURL    = "https://github.com/moparisthebest/static-curl/releases/download/v8.7.1/curl-amd64"
-	DefaultSidecarCurlSHA256 = "af5959046be89599c42085d64bfea87a9ecb5021452ba8eeb8ce04f1e0b9e6be"
-	DefaultSidecarJqURL      = "https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-linux-amd64"
-	DefaultSidecarJqSHA256   = "5942c9b0934e510ee61eb3e30273f1b3fe2590df93933a93d7c58b81d19c8ff5"
-	// DefaultSidecarTokenTTL bounds the scoped API token klotho mints for the
-	// sidecar. The token self-expires, capping the credential's lifetime even
-	// if the sidecar is interrupted before it removes itself.
+	// DefaultSidecarTokenTTL bounds the sidecar token's lifetime once a delete
+	// has started it. The token self-expires, capping the credential's life
+	// even if the sidecar is interrupted before it removes itself.
 	DefaultSidecarTokenTTL = 30 * time.Minute
-	// DefaultSidecarMemoryMiB sizes the sidecar container.
-	DefaultSidecarMemoryMiB = 128
+	// DefaultSidecarMemoryMiB sizes the sidecar container; the klotho binary
+	// is a statically linked Go program with every provider SDK in it (about
+	// 200 MB), and the container holds it only for the minutes a delete takes.
+	DefaultSidecarMemoryMiB = 512
 	// DefaultSidecarRootfsGiB sizes the sidecar's throwaway rootfs.
 	DefaultSidecarRootfsGiB = 1
 
@@ -55,10 +98,18 @@ const (
 	// mistaken for a cluster node (it is not a <klotho-cluster> VM).
 	SidecarTag = "klotho-sidecar"
 
-	// sweepScriptPath is where the baked sweep lands in the container, and
-	// sweepEnvPath is the file it sources its parameters and credential from.
-	sweepScriptPath = "usr/local/bin/klotho-sweep.sh"
-	sweepEnvPath    = "etc/klotho/sweep.env"
+	// Paths inside the sidecar's rootfs (no leading slash: tar entries).
+	sidecarBinaryPath  = "usr/local/bin/klotho"
+	sidecarInitPath    = "usr/local/bin/klotho-cleanup.sh"
+	sidecarPayloadPath = "etc/klotho/cleanup.json"
+	sidecarEnvPath     = "etc/klotho/cleanup.env"
+	sidecarConfigPath  = "etc/klotho/config.yaml"
+	sidecarCAPath      = "etc/klotho/pve-ca.pem"
+
+	// Proxmox built-in roles granted to the sidecar's token.
+	roleVMAdmin        = "PVEVMAdmin"
+	roleDatastoreAdmin = "PVEDatastoreAdmin"
+	roleAuditor        = "PVEAuditor"
 )
 
 var _ infrastructure.DeletionSidecar = (*Provider)(nil)
@@ -69,17 +120,46 @@ type newAPIToken struct {
 	Value       string `json:"value"`
 }
 
-// LaunchDeletionSidecar builds a throwaway Alpine LXC that finishes a cluster's
-// teardown and then removes itself, so klotho can return as soon as the Cluster
-// object is deleted. It is the default delete's counterpart to the in-process
-// watch+sweep that --watch runs. Implements infrastructure.DeletionSidecar.
-//
-// The sidecar runs the sweep baked into its own init, over the Proxmox API,
-// with a credential scoped to the task when klotho can mint one and the
-// cluster's own token otherwise. The sidecar: waits for Cluster API to finish
-// deleting what it can, destroys the control plane VM the cluster could not
-// remove while running on it, frees the bootstrap ISO, deletes its own one-shot
-// template, and finally destroys its own container.
+// sidecar is a cleanup sidecar container found by tag.
+type sidecar struct {
+	node   string
+	vmid   int
+	name   string
+	status string
+}
+
+// SidecarTokenName is the name of the API token minted for a cluster's
+// cleanup sidecar (on the cluster token's own user). It is deterministic so a
+// delete can find the token to scope it, and so a same-named cluster's create
+// replaces a stale one.
+func SidecarTokenName(cluster string) string { return "klotho-cleanup-" + sanitizeName(cluster) }
+
+// SidecarHostname is the sidecar container's hostname.
+func SidecarHostname(cluster string) string { return "klotho-cleanup-" + sanitizeName(cluster) }
+
+// ProvisionCleanupSidecar creates the cluster's cleanup sidecar, stopped, so a
+// later fire-and-forget delete only has to start it. Create calls it once the
+// bootstrap node is running and the state is saved; a failure is not fatal to
+// create (the delete provisions a sidecar on demand, or runs --watch), so the
+// error is reported for the log and nothing else. Implements the orchestrator's
+// SidecarProvisioner.
+func (p *Provider) ProvisionCleanupSidecar(ctx context.Context, state *cluster.State) error {
+	if state == nil || state.Spec.Name == "" {
+		return errorf("state has no cluster name")
+	}
+	if existing, err := p.findSidecars(ctx, state.Spec.Name); err == nil && len(existing) > 0 {
+		return nil
+	}
+	_, err := p.createSidecar(ctx, &state.Spec)
+	return err
+}
+
+// LaunchDeletionSidecar sets the cluster's cleanup sidecar running so it
+// finishes the teardown after klotho exits. It scopes the sidecar's token to
+// exactly what the finisher may touch now that the cluster's VMs are known,
+// bounds the token's remaining lifetime, and starts the container; a cluster
+// without a sidecar gets one provisioned on the spot (started). Implements
+// infrastructure.DeletionSidecar.
 func (p *Provider) LaunchDeletionSidecar(ctx context.Context, state *cluster.State) error {
 	if state == nil || state.Spec.Name == "" {
 		return errorf("state has no cluster name")
@@ -88,89 +168,281 @@ func (p *Provider) LaunchDeletionSidecar(ctx context.Context, state *cluster.Sta
 		return errorf("deletion sidecar needs the Proxmox URL and token; configure proxmox.url/tokenId/secret or use `klotho delete --watch`")
 	}
 	name := state.Spec.Name
-
-	node, err := p.sidecarNode(ctx)
+	sidecars, err := p.findSidecars(ctx, name)
 	if err != nil {
 		return err
 	}
+	var sc *sidecar
+	for _, s := range sidecars {
+		if s.status != "" && s.status != "unknown" {
+			sc = s
+			break
+		}
+	}
+	if sc == nil {
+		// Provisioned stopped, like at create, so the token is scoped to the
+		// cluster's resources below before the finisher ever runs.
+		p.log().Info("no cleanup sidecar found for the cluster; provisioning one now", "cluster", name)
+		if sc, err = p.createSidecar(ctx, &state.Spec); err != nil {
+			return err
+		}
+	}
+	if err := p.scopeSidecarToken(ctx, name, sc); err != nil {
+		return err
+	}
+	if sc.status == "running" {
+		return nil
+	}
+	upid, err := p.startContainer(ctx, sc.node, sc.vmid)
+	if err == nil {
+		err = p.wait(ctx, upid)
+	}
+	if err != nil {
+		return fmt.Errorf("starting the cleanup sidecar (container %d on %s): %w", sc.vmid, sc.node, err)
+	}
+	return nil
+}
+
+// createSidecar builds, uploads and creates the cluster's cleanup sidecar,
+// stopped, and returns it. The one-shot template is removed again right after
+// the container is created: the rootfs is extracted from it then and it is
+// never needed again.
+func (p *Provider) createSidecar(ctx context.Context, spec *cluster.Spec) (*sidecar, error) {
+	if p.cfg.URL == "" || p.cfg.TokenID == "" || p.cfg.Secret == "" {
+		return nil, errorf("cleanup sidecar needs the Proxmox URL and token; configure proxmox.url/tokenId/secret")
+	}
+	name := spec.Name
+	// The binary first: it is the one input that depends on the host, so a
+	// host that cannot supply it fails before anything is created.
+	bin, err := p.sidecarBinary(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	node, err := p.sidecarNode(ctx)
+	if err != nil {
+		return nil, err
+	}
 	tmplStorage, err := p.sidecarStorage(ctx, node, "vztmpl", p.cfg.Sidecar.TemplateStorage)
 	if err != nil {
-		return fmt.Errorf("choosing a template storage for the deletion sidecar: %w", err)
+		return nil, fmt.Errorf("choosing a template storage for the cleanup sidecar: %w", err)
 	}
 	rootfsStorage := firstNonEmpty(p.cfg.Sidecar.RootfsStorage, p.cfg.Sidecar.TemplateStorage)
 	rootfsStorage, err = p.sidecarStorage(ctx, node, "rootdir", rootfsStorage)
 	if err != nil {
-		return fmt.Errorf("choosing a rootfs storage for the deletion sidecar: %w", err)
+		return nil, fmt.Errorf("choosing a rootfs storage for the cleanup sidecar: %w", err)
 	}
-
-	isoVolids, err := p.sidecarISOs(ctx, state)
-	if err != nil {
-		return err
-	}
-
 	vmid, err := p.nextID(ctx)
 	if err != nil {
-		return fmt.Errorf("allocating a VMID for the deletion sidecar: %w", err)
+		return nil, fmt.Errorf("allocating a VMID for the cleanup sidecar: %w", err)
 	}
 
-	// minted is best effort; the sidecar runs with the cluster token when a
-	// scoped one cannot be created. Either way it carries a working credential.
-	tokenID, secret, _ := p.mintSidecarToken(ctx, name)
+	cred := p.sidecarCredential(ctx, name)
+	if cred.minted {
+		// The only thing a stopped sidecar may touch is itself (the ACL path
+		// need not exist yet), plus the storage its template lands on, which
+		// doubles as the proof that the cluster token can grant on storages at
+		// all (the delete needs that for the bootstrap ISO). A cluster token
+		// that cannot grant either cannot scope a sidecar: the sidecar then
+		// carries the cluster token instead, and the minted one is dropped.
+		required := map[string]string{
+			"/vms/" + strconv.Itoa(vmid): roleVMAdmin,
+			"/storage/" + tmplStorage:    roleDatastoreAdmin,
+		}
+		for path, role := range required {
+			if err := p.grant(ctx, cred.tokenID, path, role); err != nil {
+				p.log().Warn("cluster token cannot scope the sidecar token; the sidecar carries the cluster token instead",
+					"cluster", name, "path", path, "err", err)
+				p.revokeSidecarToken(ctx, name)
+				cred = sidecarCredential{tokenID: p.cfg.TokenID, secret: p.cfg.Secret}
+				break
+			}
+		}
+	}
+	if cred.minted {
+		// Read access to the node is a courtesy for task-status reads (a token
+		// may read its own tasks regardless), so a token that cannot grant on
+		// /nodes does not lose the scoped sidecar over it.
+		if err := p.grant(ctx, cred.tokenID, "/nodes/"+node, roleAuditor); err != nil {
+			p.log().Warn("sidecar token not granted read access to its node; task reads rely on task ownership", "cluster", name, "node", node, "err", err)
+		}
+	}
 
-	// Address the sidecar from the cluster's own network config: this
-	// environment has no DHCP, so the baked sweep brings eth0 up with this
-	// static address and reaches the Proxmox API over the LAN.
-	net := p.sidecarNetwork(state)
-
-	env := p.sweepEnv(sweepParams{
-		clusterName:   name,
-		node:          node,
-		selfVMID:      vmid,
-		tokenID:       tokenID,
-		secret:        secret,
-		isoVolids:     isoVolids,
-		rootfsStorage: rootfsStorage,
-		net:           net,
-	})
-
-	// The sidecar deletes its own template as its last cleanup, so its volid
-	// must be baked into the env before the template is built. The filename is
-	// deterministic, so the volid is known in advance.
-	templateFile := fmt.Sprintf("klotho-sweep-%s-%d.tar.gz", sanitizeName(name), vmid)
-	tmplVolid := tmplStorage + ":vztmpl/" + templateFile
-	env[envTemplateVolid] = node + "|" + tmplVolid
-	env[envTemplateStorage] = tmplStorage
-
-	tmpl, err := p.buildSidecarTemplate(ctx, env)
+	net := p.sidecarNetwork(spec)
+	payload := p.sidecarPayload(name, node, vmid)
+	files, err := p.sidecarFiles(bin, payload, cred, net)
 	if err != nil {
-		return fmt.Errorf("building the deletion sidecar template: %w", err)
+		return nil, err
 	}
-	uploaded, err := p.uploadVZTmpl(ctx, node, tmplStorage, templateFile, tmpl)
+	tmpl, err := p.buildSidecarTemplate(ctx, files)
 	if err != nil {
-		return fmt.Errorf("uploading the deletion sidecar template: %w", err)
+		return nil, fmt.Errorf("building the cleanup sidecar template: %w", err)
 	}
-	if uploaded != tmplVolid {
-		// Should not happen; the volid is derived from the same inputs.
-		_, _ = p.deleteVolume(ctx, node, tmplStorage, uploaded)
-		return errorf("sidecar template volid mismatch: built for %q, uploaded %q", tmplVolid, uploaded)
+	templateFile := fmt.Sprintf("klotho-cleanup-%s-%d.tar.gz", sanitizeName(name), vmid)
+	tmplVolid, err := p.uploadVZTmpl(ctx, node, tmplStorage, templateFile, tmpl)
+	if err != nil {
+		return nil, fmt.Errorf("uploading the cleanup sidecar template: %w", err)
 	}
+	// From here on the template is dropped whatever happens: it exists only
+	// to be extracted into the container's rootfs.
+	defer func() {
+		if upid, derr := p.deleteVolume(ctx, node, tmplStorage, tmplVolid); derr == nil {
+			_ = p.wait(ctx, upid)
+		}
+	}()
 
 	if err := p.createSidecarContainer(ctx, sidecarSpec{
-		node:          node,
-		vmid:          vmid,
-		clusterName:   name,
-		ostemplate:    tmplVolid,
-		rootfsStorage: rootfsStorage,
-		bridge:        p.sidecarBridge(),
-		net:           net,
-		env:           env,
+		node: node, vmid: vmid, clusterName: name, ostemplate: tmplVolid,
+		rootfsStorage: rootfsStorage, bridge: p.sidecarBridge(), net: net,
 	}); err != nil {
-		// Best effort: do not leave the one-shot template behind if the
-		// container never came up to delete it.
-		_, _ = p.deleteVolume(ctx, node, tmplStorage, tmplVolid)
-		return fmt.Errorf("creating the deletion sidecar container: %w", err)
+		return nil, fmt.Errorf("creating the cleanup sidecar container: %w", err)
+	}
+	p.log().Info("cleanup sidecar provisioned", "cluster", name, "node", node, "vmid", vmid, "scopedToken", cred.minted)
+	return &sidecar{node: node, vmid: vmid, name: SidecarHostname(name), status: "stopped"}, nil
+}
+
+// sidecarPayload is the CleanupPayload baked into the sidecar: the cluster,
+// the denylist from configuration, and the sidecar's own identity so the
+// finisher can delete it last.
+func (p *Provider) sidecarPayload(name, node string, vmid int) infrastructure.CleanupPayload {
+	return infrastructure.CleanupPayload{
+		Cluster:  name,
+		Provider: ProviderName,
+		Tag:      Tag(name),
+		Denylist: append([]string(nil), p.cfg.Sidecar.Denylist...),
+		Watch: infrastructure.CleanupWatch{
+			PollSeconds:    DefaultCleanupPollSeconds,
+			StableRounds:   DefaultCleanupStableRounds,
+			MaxWaitSeconds: DefaultCleanupMaxWaitSeconds,
+		},
+		ProviderData: map[string]string{
+			PayloadSidecarNode: node,
+			PayloadSidecarVMID: strconv.Itoa(vmid),
+		},
+	}
+}
+
+// sidecarFiles renders everything baked into the rootfs besides the base
+// image: the klotho binary, the init shim, the payload, the credential and
+// network (an env file), a klotho configuration, and the CA when one is
+// configured.
+func (p *Provider) sidecarFiles(bin []byte, payload infrastructure.CleanupPayload, cred sidecarCredential, net sidecarNet) ([]rootfsFile, error) {
+	payloadJSON, err := json.MarshalIndent(payload, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("encoding the cleanup payload: %w", err)
+	}
+	insecure := "0"
+	if p.cfg.Insecure {
+		insecure = "1"
+	}
+	env := map[string]string{
+		"KLOTHO_PROXMOX_URL":      p.cfg.URL,
+		"KLOTHO_PROXMOX_TOKEN_ID": cred.tokenID,
+		"KLOTHO_PROXMOX_SECRET":   cred.secret,
+		"KLOTHO_PROXMOX_INSECURE": insecure,
+		"KLOTHO_CONFIG":           "/" + sidecarConfigPath,
+		"KLOTHO_PAYLOAD":          "/" + sidecarPayloadPath,
+		"HOME":                    "/root",
+	}
+	if net.static {
+		env[envNetIP] = net.ip
+		env[envNetPrefix] = strconv.Itoa(net.prefix)
+		if net.gateway != "" {
+			env[envNetGW] = net.gateway
+		}
+		if net.dns != "" {
+			env[envNetDNS] = net.dns
+		}
+	}
+	// The baked configuration keeps `klotho cleanup` off every other backend:
+	// it reads its payload from a file and needs only the Proxmox connection,
+	// which comes from the environment.
+	cfg := "# klotho cleanup sidecar configuration; the connection comes from the environment.\n" +
+		"backend: file\nstateDir: /var/lib/klotho\nencryption:\n  plain: true\n"
+	if len(p.cfg.CACert) > 0 {
+		cfg += "proxmox:\n  caCertFile: /" + sidecarCAPath + "\n"
+	}
+	// Normalize line endings: the shim is embedded from the working tree and
+	// runs under BusyBox sh in the container, which rejects CRLF.
+	shim := bytes.ReplaceAll(sidecarInitScript, []byte("\r\n"), []byte("\n"))
+	files := []rootfsFile{
+		{path: sidecarBinaryPath, mode: 0o755, data: bin},
+		{path: sidecarInitPath, mode: 0o755, data: shim},
+		{path: sidecarPayloadPath, mode: 0o600, data: payloadJSON},
+		{path: sidecarEnvPath, mode: 0o600, data: renderEnvFile(env)},
+		{path: sidecarConfigPath, mode: 0o644, data: []byte(cfg)},
+	}
+	if len(p.cfg.CACert) > 0 {
+		files = append(files, rootfsFile{path: sidecarCAPath, mode: 0o644, data: p.cfg.CACert})
+	}
+	return files, nil
+}
+
+// sidecarBinary returns the klotho binary baked into the sidecar: the
+// configured linux/amd64 build, or this very executable when the host is
+// linux/amd64 already. It must be a static x86-64 ELF (CGO_ENABLED=0) since
+// the sidecar is an x86_64 Alpine (musl) container; a wrong file is refused
+// here rather than failing at the sidecar's first boot.
+func (p *Provider) sidecarBinary(ctx context.Context) ([]byte, error) {
+	var (
+		data []byte
+		err  error
+		from string
+	)
+	switch {
+	case p.binarySource != nil:
+		data, err = p.binarySource(ctx)
+		from = "binary source"
+	case p.cfg.Sidecar.KlothoBinary != "":
+		from = p.cfg.Sidecar.KlothoBinary
+		data, err = os.ReadFile(from)
+	case runtime.GOOS == "linux" && runtime.GOARCH == "amd64":
+		if from, err = os.Executable(); err == nil {
+			data, err = os.ReadFile(from)
+		}
+	default:
+		return nil, errorf("the cleanup sidecar needs a linux/amd64 klotho binary and this host is %s/%s; set proxmox.sidecar.klothoBinary to a `GOOS=linux GOARCH=amd64 CGO_ENABLED=0` build", runtime.GOOS, runtime.GOARCH)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("reading the klotho binary for the cleanup sidecar (%s): %w", from, err)
+	}
+	if err := checkLinuxAMD64ELF(data); err != nil {
+		return nil, errorf("klotho binary for the cleanup sidecar (%s): %v", from, err)
+	}
+	return data, nil
+}
+
+// checkLinuxAMD64ELF rejects anything but a 64-bit little-endian x86-64 ELF.
+func checkLinuxAMD64ELF(b []byte) error {
+	switch {
+	case len(b) < 20 || string(b[:4]) != "\x7fELF":
+		return errors.New("not an ELF executable")
+	case b[4] != 2:
+		return errors.New("not a 64-bit ELF")
+	case b[5] != 1:
+		return errors.New("not a little-endian ELF")
+	case binary.LittleEndian.Uint16(b[18:20]) != 0x3e:
+		return errors.New("not an x86-64 ELF")
 	}
 	return nil
+}
+
+// findSidecars returns the cluster's cleanup sidecars: every LXC carrying both
+// the cluster's tag and SidecarTag, lowest VMID first.
+func (p *Provider) findSidecars(ctx context.Context, cluster string) ([]*sidecar, error) {
+	res, err := p.resources(ctx, resourceVM)
+	if err != nil {
+		return nil, err
+	}
+	tag := Tag(cluster)
+	var out []*sidecar
+	for _, r := range res {
+		if r.Type == "lxc" && resHasTag(r, tag) && resHasTag(r, SidecarTag) {
+			out = append(out, &sidecar{node: r.Node, vmid: int(r.VMID), name: r.Name, status: r.Status})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].vmid < out[j].vmid })
+	return out, nil
 }
 
 // sidecarNode picks the online node the sidecar runs on: the configured Node
@@ -181,7 +453,7 @@ func (p *Provider) sidecarNode(ctx context.Context) (string, error) {
 		return "", err
 	}
 	if len(nodes) == 0 {
-		return "", errorf("no online node to run the deletion sidecar on")
+		return "", errorf("no online node to run the cleanup sidecar on")
 	}
 	if p.cfg.Node != "" {
 		for _, n := range nodes {
@@ -250,13 +522,13 @@ func (n sidecarNet) net0(bridge string) string {
 
 // sidecarNetwork determines how the sidecar addresses itself. SidecarConfig.IP
 // wins; otherwise a free address is derived from the cluster's node range. When
-// neither yields an address it returns DHCP addressing (static=false), the
-// legacy behaviour, so environments that do run DHCP keep working.
-func (p *Provider) sidecarNetwork(state *cluster.State) sidecarNet {
+// neither yields an address it returns DHCP addressing (static=false), so
+// environments that do run DHCP keep working.
+func (p *Provider) sidecarNetwork(spec *cluster.Spec) sidecarNet {
 	s := p.cfg.Sidecar
 	vars := map[string]string{}
-	if state != nil {
-		vars = state.Spec.Variables
+	if spec != nil {
+		vars = spec.Variables
 	}
 	gateway := firstNonEmpty(s.Gateway, vars[VarGateway])
 	dns := firstNonEmpty(s.DNS, firstListItem(vars[VarDNSServers]))
@@ -377,56 +649,177 @@ func lastAddr(p netip.Prefix) netip.Addr {
 	return netip.AddrFrom4([4]byte{byte(v >> 24), byte(v >> 16), byte(v >> 8), byte(v)})
 }
 
-// sidecarISOs returns the bootstrap ISO volumes to free, as "<node>|<volid>"
-// entries, from the cluster's teardown plan.
-func (p *Provider) sidecarISOs(ctx context.Context, state *cluster.State) ([]string, error) {
-	plan, err := p.Plan(ctx, state)
-	if err != nil {
-		return nil, fmt.Errorf("planning the deletion sidecar's ISO cleanup: %w", err)
-	}
-	var out []string
-	for _, r := range plan.Resources {
-		if r.Kind != ResourceKindISO {
-			continue
-		}
-		node, volid, ok := strings.Cut(r.ID, "/")
-		if !ok || node == "" || volid == "" {
-			continue
-		}
-		out = append(out, node+"|"+volid)
-	}
-	return out, nil
+// sidecarCredential is what the sidecar authenticates with: a token minted
+// for the cluster (minted=true, scoped by ACLs) or, when minting is not
+// possible, the cluster token itself.
+type sidecarCredential struct {
+	tokenID, secret string
+	minted          bool
 }
 
-// mintSidecarToken tries to mint a non-privsep, short-expiry API token for the
-// cluster's own user so the sidecar carries a credential scoped to the task. It
-// is best effort: a least-privilege token usually cannot create tokens, so on
-// any failure it falls back to the cluster token and reports minted=false.
-func (p *Provider) mintSidecarToken(ctx context.Context, clusterName string) (tokenID, secret string, minted bool) {
+// sidecarCredential mints the cluster's sidecar token on the cluster token's
+// own user: privilege-separated (it has no permissions until ACLs grant them)
+// and without expiry (it must outlive the cluster; LaunchDeletionSidecar
+// bounds it when the delete starts). A stale token of the same name, left by
+// an earlier cluster of this name, is replaced, which also drops its ACLs;
+// expired sidecar tokens of other clusters are pruned on the way. Best
+// effort: a token that cannot mint tokens falls back to the cluster token, so
+// the sidecar always carries a working credential.
+func (p *Provider) sidecarCredential(ctx context.Context, clusterName string) sidecarCredential {
+	fallback := sidecarCredential{tokenID: p.cfg.TokenID, secret: p.cfg.Secret}
 	userID, _, ok := strings.Cut(p.cfg.TokenID, "!")
 	if !ok || userID == "" {
-		return p.cfg.TokenID, p.cfg.Secret, false
+		return fallback
 	}
-	suffix, err := shortRand()
+	p.pruneSidecarTokens(ctx, userID, clusterName)
+	tokenName := SidecarTokenName(clusterName)
+	body := map[string]string{
+		"privsep": "1",
+		"comment": "klotho cleanup sidecar token for cluster " + clusterName + "; scoped by ACL, bounded at delete",
+	}
+	var nt newAPIToken
+	if err := p.client.Post(ctx, tokenPath(userID, tokenName), body, &nt); err != nil || nt.FullTokenID == "" || nt.Value == "" {
+		p.log().Warn("could not mint a scoped token for the cleanup sidecar; it carries the cluster token instead", "cluster", clusterName, "err", err)
+		return fallback
+	}
+	return sidecarCredential{tokenID: nt.FullTokenID, secret: nt.Value, minted: true}
+}
+
+// sidecarTokenPrefixes are the names klotho has minted sidecar tokens under:
+// the current one, and the one the former shell-sweep sidecar used.
+var sidecarTokenPrefixes = []string{"klotho-cleanup-", "klotho-del-"}
+
+// pruneSidecarTokens deletes the token a previous cluster of this name left
+// behind and every klotho sidecar token that has expired, best effort.
+// Deleting a token also removes its ACL entries.
+func (p *Provider) pruneSidecarTokens(ctx context.Context, userID, clusterName string) {
+	var tokens []struct {
+		TokenID string `json:"tokenid"`
+		Expire  int64  `json:"expire"`
+	}
+	if err := p.client.Get(ctx, "/access/users/"+userID+"/token", &tokens); err != nil {
+		return
+	}
+	now := time.Now().Unix()
+	own := SidecarTokenName(clusterName)
+	for _, t := range tokens {
+		ours := false
+		for _, prefix := range sidecarTokenPrefixes {
+			ours = ours || strings.HasPrefix(t.TokenID, prefix)
+		}
+		if !ours {
+			continue
+		}
+		if t.TokenID == own || (t.Expire > 0 && t.Expire < now) {
+			_ = p.client.Delete(ctx, tokenPath(userID, t.TokenID), nil)
+		}
+	}
+}
+
+func tokenPath(userID, tokenName string) string {
+	return fmt.Sprintf("/access/users/%s/token/%s", userID, tokenName)
+}
+
+// revokeSidecarToken deletes the cluster's sidecar token (and so its ACLs),
+// best effort.
+func (p *Provider) revokeSidecarToken(ctx context.Context, clusterName string) {
+	if userID, _, ok := strings.Cut(p.cfg.TokenID, "!"); ok && userID != "" {
+		_ = p.client.Delete(ctx, tokenPath(userID, SidecarTokenName(clusterName)), nil)
+	}
+}
+
+// scopeSidecarToken widens the sidecar token's ACLs to exactly what the
+// finisher may touch now that the delete has started: every VM of the cluster
+// that passes the three-gate rule, the storages their disks live on, the
+// storages holding the bootstrap ISO, and the nodes involved (read-only). It
+// then bounds the token's remaining lifetime. A sidecar that carries the
+// cluster token (no minted token exists) needs no scoping and is left alone.
+func (p *Provider) scopeSidecarToken(ctx context.Context, clusterName string, sc *sidecar) error {
+	userID, _, ok := strings.Cut(p.cfg.TokenID, "!")
+	if !ok || userID == "" {
+		return nil
+	}
+	tokenName := SidecarTokenName(clusterName)
+	var tok struct {
+		Privsep gp.IntOrBool `json:"privsep"`
+	}
+	if err := p.client.Get(ctx, tokenPath(userID, tokenName), &tok); err != nil {
+		// No scoped token: the sidecar was provisioned with the cluster token.
+		return nil
+	}
+	tokenID := userID + "!" + tokenName
+	tag := Tag(clusterName)
+	deny := newDenylist(p.cfg.Sidecar.Denylist)
+
+	vms, err := p.taggedVMs(ctx, tag)
 	if err != nil {
-		return p.cfg.TokenID, p.cfg.Secret, false
+		return fmt.Errorf("listing the cluster's VMs to scope the sidecar token: %w", err)
 	}
-	tokenName := "klotho-del-" + sanitizeName(clusterName) + "-" + suffix
+	grants := map[string]string{
+		"/vms/" + strconv.Itoa(sc.vmid): roleVMAdmin,
+		"/nodes/" + sc.node:             roleAuditor,
+	}
+	for _, v := range vms {
+		if vmKeepReason(v, clusterName, tag, deny) != "" {
+			continue
+		}
+		grants["/vms/"+strconv.FormatUint(v.VMID, 10)] = roleVMAdmin
+		grants["/nodes/"+v.Node] = roleAuditor
+		// The VM's disks: destroying a VM frees them on their storage.
+		if cfg, err := p.readVMConfig(ctx, v.Node, int(v.VMID)); err == nil {
+			for _, st := range diskStorages(cfg) {
+				grants["/storage/"+st] = roleDatastoreAdmin
+			}
+		}
+	}
+	isos, err := p.findISOs(ctx, clusterName)
+	if err != nil {
+		return fmt.Errorf("locating the bootstrap ISO to scope the sidecar token: %w", err)
+	}
+	for _, iso := range isos {
+		grants["/storage/"+iso.storage] = roleDatastoreAdmin
+		grants["/nodes/"+iso.node] = roleAuditor
+	}
+	paths := make([]string, 0, len(grants))
+	for path := range grants {
+		paths = append(paths, path)
+	}
+	sort.Strings(paths)
+	// A grant that fails leaves that resource out of the sidecar's reach: the
+	// finisher keeps what it cannot see, which is the fail-safe outcome, and
+	// `klotho cleanup <cluster>` from a host still reclaims it. Only the
+	// read-only node grants are expected to fail on a token without Sys
+	// permissions; everything else is reported.
+	var ungranted []string
+	for _, path := range paths {
+		if err := p.grant(ctx, tokenID, path, grants[path]); err != nil {
+			if strings.HasPrefix(path, "/nodes/") {
+				continue
+			}
+			ungranted = append(ungranted, path)
+			p.log().Warn("sidecar token not granted; the finisher will keep this resource", "cluster", clusterName, "path", path, "err", err)
+		}
+	}
+	if len(ungranted) > 0 {
+		p.log().Warn("the cleanup sidecar cannot reach every resource of the cluster; reclaim leftovers with `klotho cleanup` from a host",
+			"cluster", clusterName, "paths", ungranted)
+	}
+
 	ttl := p.cfg.Sidecar.TokenTTL
 	if ttl <= 0 {
 		ttl = DefaultSidecarTokenTTL
 	}
-	body := map[string]string{
-		"privsep": "0",
-		"expire":  strconv.FormatInt(time.Now().Add(ttl).Unix(), 10),
-		"comment": "klotho deletion sidecar for " + clusterName,
+	expire := map[string]string{"expire": strconv.FormatInt(time.Now().Add(ttl).Unix(), 10)}
+	if err := p.client.Put(ctx, tokenPath(userID, tokenName), expire, nil); err != nil {
+		return fmt.Errorf("bounding the sidecar token's lifetime: %w", err)
 	}
-	var nt newAPIToken
-	path := fmt.Sprintf("/access/users/%s/token/%s", userID, tokenName)
-	if err := p.client.Post(ctx, path, body, &nt); err != nil || nt.FullTokenID == "" || nt.Value == "" {
-		return p.cfg.TokenID, p.cfg.Secret, false
-	}
-	return nt.FullTokenID, nt.Value, true
+	p.log().Info("cleanup sidecar token scoped", "cluster", clusterName, "token", tokenID, "paths", len(paths), "ttl", ttl)
+	return nil
+}
+
+// grant adds an ACL entry giving tokenID role on path (propagating).
+func (p *Provider) grant(ctx context.Context, tokenID, path, role string) error {
+	return p.client.UpdateACL(ctx, gp.ACLOptions{Path: path, Roles: role, Tokens: tokenID, Propagate: true})
 }
 
 // uploadVZTmpl uploads data as a vztmpl (container template) to storage on
@@ -440,7 +833,7 @@ func (p *Provider) uploadVZTmpl(ctx context.Context, node, storage, filename str
 	}
 	var upid gp.UPID
 	err := p.client.UploadReader(fmt.Sprintf("/nodes/%s/storage/%s/upload", node, storage),
-		map[string]string{"content": "vztmpl"}, filename, &ctxReader{ctx: ctx, r: strings.NewReader(string(data))}, int64(len(data)), &upid)
+		map[string]string{"content": "vztmpl"}, filename, &ctxReader{ctx: ctx, r: bytes.NewReader(data)}, int64(len(data)), &upid)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return "", fmt.Errorf("proxmox: template upload aborted: %w", ctxErr)
@@ -464,12 +857,11 @@ type sidecarSpec struct {
 	rootfsStorage string
 	bridge        string
 	net           sidecarNet
-	env           map[string]string
 }
 
-// createSidecarContainer creates and starts the unprivileged Alpine LXC. The
-// container boots straight into the baked sweep (see buildSidecarTemplate), so
-// start=1 is all that is needed to set it running.
+// createSidecarContainer creates the unprivileged Alpine LXC, stopped. The
+// container boots straight into the finisher (see buildSidecarTemplate), so
+// starting it is all a delete needs to do.
 func (p *Provider) createSidecarContainer(ctx context.Context, s sidecarSpec) error {
 	mem := p.cfg.Sidecar.MemoryMiB
 	if mem <= 0 {
@@ -478,7 +870,7 @@ func (p *Provider) createSidecarContainer(ctx context.Context, s sidecarSpec) er
 	body := map[string]string{
 		"vmid":         strconv.Itoa(s.vmid),
 		"ostemplate":   s.ostemplate,
-		"hostname":     fmt.Sprintf("klotho-del-%s", sanitizeName(s.clusterName)),
+		"hostname":     SidecarHostname(s.clusterName),
 		"cores":        "1",
 		"memory":       strconv.Itoa(mem),
 		"swap":         "0",
@@ -486,13 +878,15 @@ func (p *Provider) createSidecarContainer(ctx context.Context, s sidecarSpec) er
 		"net0":         s.net.net0(s.bridge),
 		"unprivileged": "1",
 		"onboot":       "0",
-		"start":        "1",
+		"start":        "0",
 		"tags":         strings.Join([]string{Tag(s.clusterName), SidecarTag}, ";"),
-		"description":  fmt.Sprintf("klotho deletion sidecar for cluster %s; destroys itself when done", s.clusterName),
+		"description": fmt.Sprintf("klotho cleanup sidecar for cluster %s: runs `klotho cleanup --from-payload` when started "+
+			"and destroys itself when done. Started by `klotho delete`; safe to remove if the cluster is gone.", s.clusterName),
 	}
-	// Set the container's resolver too, so name resolution works even though the
-	// sweep reaches the API by IP; the baked init writes /etc/resolv.conf as a
-	// backstop for custom rootfs images Proxmox does not configure.
+	// Set the container's resolver too, so name resolution works even though
+	// the finisher usually reaches the API by IP; the init shim writes
+	// /etc/resolv.conf as a backstop for custom rootfs images Proxmox does not
+	// configure.
 	if s.net.static && s.net.dns != "" {
 		body["nameserver"] = s.net.dns
 	}
@@ -504,15 +898,6 @@ func (p *Provider) createSidecarContainer(ctx context.Context, s sidecarSpec) er
 		return p.wait(ctx, sv)
 	}
 	return nil
-}
-
-// shortRand returns 4 random hex bytes for disambiguating generated names.
-func shortRand() (string, error) {
-	var b [4]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(b[:]), nil
 }
 
 // sanitizeName reduces a cluster name to the characters Proxmox accepts in a
@@ -543,8 +928,8 @@ func firstNonEmpty(vals ...string) string {
 	return ""
 }
 
-// httpClient is the HTTP client used to fetch the Alpine rootfs; a field so a
-// test can stub it. nil means http.DefaultClient.
+// sidecarHTTPGet fetches a URL for the sidecar build (the Alpine rootfs); a
+// variable so a test can stub it.
 var sidecarHTTPGet = func(ctx context.Context, url string) (io.ReadCloser, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
