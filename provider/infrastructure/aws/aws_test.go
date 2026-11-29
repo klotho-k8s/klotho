@@ -327,9 +327,14 @@ func TestTagMachineTemplatesUsesAdditionalTags(t *testing.T) {
 			t.Errorf("%s: spec.template.spec.tags should not be set for AWS", o.GetName())
 		}
 	}
-	// Non-MachineTemplate objects are untouched.
+	// The AWSCluster carries the tag in spec.additionalTags (not under
+	// spec.template.spec), so CAPA stamps it on the whole network tier.
 	if _, found, _ := unstructured.NestedStringMap(objs[2].Object, "spec", "template", "spec", "additionalTags"); found {
-		t.Error("AWSCluster should not get additionalTags")
+		t.Error("AWSCluster should not get spec.template.spec.additionalTags")
+	}
+	ct, found, err := unstructured.NestedStringMap(objs[2].Object, "spec", "additionalTags")
+	if err != nil || !found || ct[ClusterTagKey] != "awse2e" {
+		t.Errorf("AWSCluster spec.additionalTags = %v (found=%v err=%v), want %s=awse2e", ct, found, err, ClusterTagKey)
 	}
 }
 

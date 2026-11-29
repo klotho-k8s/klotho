@@ -137,6 +137,12 @@ github.com/aws/aws-sdk-go-v2/service/dynamodb v1.74.3 h1:7YEvuHU19xA8Ikc8r9uegbo
 github.com/aws/aws-sdk-go-v2/service/dynamodb v1.74.3/go.mod h1:jYPx4d1dVRRoLIqcTiwhsusN4CqE/PLh516bn/LEhWw=
 github.com/aws/aws-sdk-go-v2/service/ec2 v1.350.1 h1:asGQ73UKcvt4n84nynMGANAUsc8UdP3ArghrA67HHS8=
 github.com/aws/aws-sdk-go-v2/service/ec2 v1.350.1/go.mod h1:TuI75JUkdBEo50OZiLRsi30RrAp5b96zrGvEyu6GoiA=
+github.com/aws/aws-sdk-go-v2/service/elasticloadbalancing v1.42.2 h1:2hXfXKpWM79OUhlOc1sWhGCQjmYXF78129drk1DBTBE=
+github.com/aws/aws-sdk-go-v2/service/elasticloadbalancing v1.42.2/go.mod h1:szA09ohgWw7s3B9wgiGOk2ppDx5yPYFXxwny8v7RThs=
+github.com/aws/aws-sdk-go-v2/service/elasticloadbalancingv2 v1.65.2 h1:dSHOjcY5ukya1aHttrEALQy0kAfWOvsRRV++DYyjvXg=
+github.com/aws/aws-sdk-go-v2/service/elasticloadbalancingv2 v1.65.2/go.mod h1:Zn+r9l/WzSBdghg4+rrbXIJnQAVNXOCLODRQRXZ4Ptg=
+github.com/aws/aws-sdk-go-v2/service/iam v1.68.2 h1:hOvJLvvQbpESan2WyKyixiwt5tvytBB51ZjI7Kt5HSA=
+github.com/aws/aws-sdk-go-v2/service/iam v1.68.2/go.mod h1:s0aublssLG22R4Ovy0zGyhqyz2TmIPU+rUInf7dhLNQ=
 github.com/aws/aws-sdk-go-v2/service/internal/accept-encoding v1.13.27 h1:2jIfOe8ZuoStxOkRtVU45zxgvt/qeIRChhm2USOS6g8=
 github.com/aws/aws-sdk-go-v2/service/internal/accept-encoding v1.13.27/go.mod h1:LpMjYa8iT3kMkAxsVCGfyXkBDOOKsziY6S2wSpEvY70=
 github.com/aws/aws-sdk-go-v2/service/internal/checksum v1.11.14 h1:xZolVZk8AKg8m9Axl7IZreaUEOrFmomgaXjWzpiAiWM=

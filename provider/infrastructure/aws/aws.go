@@ -169,6 +169,12 @@ type Provider struct {
 
 	launchPoll time.Duration
 	launchWait time.Duration
+
+	// cloud, when set, is the finisher's AWS surface; nil builds the SDK
+	// implementation from the payload's region (see cleanup.go).
+	cloud            cleanupCloud
+	cleanupRetryWait time.Duration
+	cleanupAttempts  int
 }
 
 // New returns a provider talking to EC2 through client, normally built by

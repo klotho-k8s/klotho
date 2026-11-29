@@ -112,6 +112,34 @@ func (p *Provider) TagMachineTemplates(objs []*unstructured.Unstructured, tag st
 			return errorf("setting additionalTags of %s %q: %v", obj.GetKind(), obj.GetName(), err)
 		}
 	}
+	return tagCluster(objs, tag)
+}
+
+// tagCluster records klotho's ownership tag in the AWSCluster's
+// spec.additionalTags. CAPA applies it to every resource it creates for the
+// cluster (VPC, subnets, gateways, route tables, security groups, load
+// balancers, ...), so one uniform tag finds the whole network tier for the
+// teardown finisher (`klotho cleanup`), which the controllers cannot delete
+// once the last control plane node is gone. A tag the user already set under
+// the same key is overwritten: the finisher's first gate depends on it.
+func tagCluster(objs []*unstructured.Unstructured, tag string) error {
+	for _, obj := range objs {
+		gvk := obj.GroupVersionKind()
+		if gvk.Group != generate.InfrastructureGroup || gvk.Kind != "AWSCluster" {
+			continue
+		}
+		tags, _, err := unstructured.NestedStringMap(obj.Object, "spec", "additionalTags")
+		if err != nil {
+			return errorf("reading additionalTags of %s %q: %v", obj.GetKind(), obj.GetName(), err)
+		}
+		if tags == nil {
+			tags = map[string]string{}
+		}
+		tags[ClusterTagKey] = tag
+		if err := unstructured.SetNestedStringMap(obj.Object, tags, "spec", "additionalTags"); err != nil {
+			return errorf("setting additionalTags of %s %q: %v", obj.GetKind(), obj.GetName(), err)
+		}
+	}
 	return nil
 }
 
