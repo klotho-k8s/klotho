@@ -20,16 +20,25 @@ type fakeRuntime struct {
 	removedNetworks []string
 	removedVolumes  []string
 	cleanup         *CleanupOpts
+	// volumes are the volumes that exist; RemoveVolume deletes from it.
+	volumes map[string]bool
+	// unmanagedNets lists networks without the klotho managed label.
+	unmanagedNets map[string]bool
+	// attached maps a container to the network it is on (for InspectNetwork).
+	attached map[string]string
 }
 
 func newFakeRuntime() *fakeRuntime {
 	return &fakeRuntime{
-		networks:   map[string]bool{},
-		containers: map[string]*Container{},
-		execs:      map[string][][]string{},
-		ports:      map[string]int{},
-		nextIP:     2,
-		nextPort:   35000,
+		volumes:       map[string]bool{},
+		unmanagedNets: map[string]bool{},
+		attached:      map[string]string{},
+		networks:      map[string]bool{},
+		containers:    map[string]*Container{},
+		execs:         map[string][][]string{},
+		ports:         map[string]int{},
+		nextIP:        2,
+		nextPort:      35000,
 	}
 }
 
@@ -52,6 +61,7 @@ func (f *fakeRuntime) RunNode(_ context.Context, opts RunOpts) (string, error) {
 		f.ports[opts.Name] = f.nextPort
 		f.nextPort++
 	}
+	f.attached[opts.Name] = opts.Network
 	f.containers[opts.Name] = &Container{
 		ID: "id-" + opts.Name, Name: opts.Name, Image: opts.Image,
 		Running: true, Labels: opts.Labels, IP: ip,
@@ -112,6 +122,7 @@ func (f *fakeRuntime) RemoveVolume(_ context.Context, name string) error {
 	if name == "" {
 		return nil
 	}
+	delete(f.volumes, name)
 	f.removedVolumes = append(f.removedVolumes, name)
 	return nil
 }
@@ -136,6 +147,32 @@ func (f *fakeRuntime) RemoveNetwork(_ context.Context, name string) error {
 	delete(f.networks, name)
 	f.removedNetworks = append(f.removedNetworks, name)
 	return nil
+}
+
+// InspectNetwork reports a fake network: labelled managed unless listed in
+// unmanagedNets, with the containers whose network field names it.
+func (f *fakeRuntime) InspectNetwork(_ context.Context, name string) (Network, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.networks[name] {
+		return Network{}, false, nil
+	}
+	n := Network{Name: name, Labels: map[string]string{}}
+	if !f.unmanagedNets[name] {
+		n.Labels[ManagedLabelKey] = "true"
+	}
+	for cn := range f.containers {
+		if f.attached[cn] == name {
+			n.Containers = append(n.Containers, cn)
+		}
+	}
+	return n, true, nil
+}
+
+func (f *fakeRuntime) VolumeExists(_ context.Context, name string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.volumes[name], nil
 }
 
 func (f *fakeRuntime) RunCleanup(_ context.Context, opts CleanupOpts) (string, error) {

@@ -3,7 +3,11 @@
 // and what is remembered about it afterwards.
 package cluster
 
-import "time"
+import (
+	"time"
+
+	"github.com/klotho-k8s/klotho/provider/cleanup"
+)
 
 // Spec is the user's request for a cluster, resolved from flags, config, and
 // provider discovery before any provider is called.
@@ -59,6 +63,35 @@ type State struct {
 	// Reserved marks a record that only claims the name; provisioning never
 	// completed, or had not started, when it was written.
 	Reserved bool `json:"reserved,omitempty"`
+	// Cleanup is the teardown record: everything the finisher (`klotho
+	// cleanup`) needs to reclaim the cluster's resources from outside it. It is
+	// written at create time and the record is not removed until the finisher
+	// confirms zero residue.
+	Cleanup *cleanup.Payload `json:"cleanup,omitempty"`
+	// Teardown is set once a delete has begun. A record that outlives a delete
+	// with Phase TeardownUnreclaimed flags resources still to be reclaimed.
+	Teardown *Teardown `json:"teardown,omitempty"`
+}
+
+// Teardown phases.
+const (
+	// TeardownDeleting: a delete was issued; the finisher has not yet confirmed
+	// zero residue.
+	TeardownDeleting = "deleting"
+	// TeardownUnreclaimed: the finisher ran and owned resources remain.
+	TeardownUnreclaimed = "unreclaimed"
+)
+
+// Teardown is the progress of a delete, kept in the state record until the
+// finisher confirms zero residue.
+type Teardown struct {
+	Phase string `json:"phase"`
+	// Unreclaimed lists owned resources still present after the last finisher
+	// run (Phase TeardownUnreclaimed).
+	Unreclaimed []cleanup.Resource `json:"unreclaimed,omitempty"`
+	// Message is the last finisher failure, if any.
+	Message   string    `json:"message,omitempty"`
+	UpdatedAt time.Time `json:"updatedAt"`
 }
 
 // KeyPair is a PEM-encoded certificate and private key.

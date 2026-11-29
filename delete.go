@@ -100,6 +100,16 @@ func adminKubeconfig(st *cluster.State) ([]byte, error) {
 // Cluster API. It is the emergency path and the fallback when the cluster's
 // API is gone.
 func deleteDirect(ctx context.Context, deps Deps, name string, st *cluster.State, plan *infrastructure.Plan, log *slog.Logger) error {
+	if _, ok := deps.Infra.(infrastructure.Cleaner); ok {
+		// The finisher reclaims what klotho owns (three-gate rule) and removes the
+		// record only on zero residue.
+		log.Info("cluster API is not used; running the cleanup finisher", "resources", len(plan.Resources))
+		if err := finish(ctx, deps, name, log); err != nil {
+			return err
+		}
+		log.Info("deleted")
+		return nil
+	}
 	log.Info("tearing down", "resources", len(plan.Resources))
 	if err := deps.Infra.Teardown(ctx, st, plan); err != nil {
 		return fmt.Errorf("tearing down %s: %w", name, err)
@@ -125,6 +135,8 @@ func deleteViaClusterAPI(ctx context.Context, deps Deps, name string, st *cluste
 		return fmt.Errorf("deleting Cluster %s: %w", name, err)
 	}
 
+	_, finisher := deps.Infra.(infrastructure.Cleaner)
+
 	if !opts.watch() {
 		if sc, ok := deps.Infra.(infrastructure.DeletionSidecar); ok {
 			log.Info("launching the deletion sidecar to finish the teardown after klotho exits")
@@ -133,6 +145,12 @@ func deleteViaClusterAPI(ctx context.Context, deps Deps, name string, st *cluste
 			}
 		} else {
 			log.Info("fire-and-forget: Cluster API is deleting the cluster and finishes the last machine itself")
+		}
+		if finisher {
+			// The record is the teardown record: it stays, flagged deleting, until
+			// `klotho cleanup` confirms zero residue.
+			log.Info("deletion issued; the record is kept until \"klotho cleanup " + name + "\" confirms zero residue")
+			return nil
 		}
 		if deps.Payload != nil {
 			if err := deps.Payload.Remove(ctx, name); err != nil {
@@ -151,6 +169,18 @@ func deleteViaClusterAPI(ctx context.Context, deps Deps, name string, st *cluste
 
 	if err := watchDeletion(ctx, deps, st, cl, opts, log); err != nil {
 		return err
+	}
+
+	if finisher {
+		// watchDeletion returned because the cluster is gone (nothing left, the
+		// API sustainedly unreachable, or the watch timed out): hand over to the
+		// same finisher `klotho cleanup` runs.
+		log.Info("cluster is gone; running the cleanup finisher")
+		if err := finish(ctx, deps, name, log); err != nil {
+			return err
+		}
+		log.Info("deleted")
+		return nil
 	}
 
 	plan, err := deps.Infra.Plan(ctx, st)

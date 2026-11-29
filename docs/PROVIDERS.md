@@ -52,6 +52,33 @@ inside)
 | Apple `vz` | CAPVZ | by name / `providerID` | node-zero IP | ✅ adapter | 🟡 awaiting Mac run | 🧹 daemon finisher (no deadlock) | macOS / Apple Silicon |
 | vSphere | CAPV | by `providerID` | kube-vip / user-supplied | ✅ | 🟡 **help wanted** | 🧹 govmomi external finisher (no sidecar) | — |
 
+## The teardown finisher (`klotho cleanup`)
+
+A self-managed cluster's controllers die with its last control-plane node, so
+cluster-scoped residue (and on a cloud the VPC/LB/SG/NAT) outlives a delete. The
+finisher is one Go code path, `klotho cleanup`, that reclaims what klotho created from
+outside the cluster once it is gone. It runs identically on the operator's machine,
+from `klotho delete --watch`, in a sidecar, or in a Lambda; only the credentials and how
+"gone" is detected differ.
+
+- `klotho cleanup <name>` reads the teardown record (the state record's `cleanup`
+  payload); `klotho cleanup --from-payload file.json` is self-contained for a detached
+  host (`klotho cleanup <name> --export-payload` prints one).
+- `--once` (default) checks the cluster API is gone, sweeps, or exits 3 to be re-invoked.
+  `--watch` long-polls until it is gone. `--force` asserts it is gone. `--dry-run` prints
+  the plan only.
+- **Three gates, default keep.** A resource is deleted only if (1) it carries klotho's tag
+  `klotho.io/cluster=<name>`, (2) the provider confirms it is natively owned, and (3) it
+  is not in the payload's bring-your-own denylist. The plan ("will delete" / "will keep",
+  with the reason) is printed before anything is destroyed.
+- The state record is the teardown record: it is kept (`klotho list` shows a TEARDOWN
+  column) until the finisher confirms zero residue, so an interrupted delete leaves a
+  record flagged `deleting` or `unreclaimed`.
+
+A provider opts in by implementing `infrastructure.Cleaner` (and optionally
+`infrastructure.PayloadEnricher`); the shared loop lives in `provider/cleanup`. Providers
+that have not opted in keep their existing `Teardown` path.
+
 ## Provider notes
 
 ### Proxmox (CAPMOX) — reference implementation
@@ -65,7 +92,11 @@ cluster.
 ### Docker (CAPD)
 Uses the real upstream CAPD controller (klotho binds the Docker socket into it); the only
 thing skipped versus `clusterctl` is the kind cluster. Teardown is a Docker-in-Docker
-cleanup container plus an in-process `--watch` mode; 100% teardown proven on podman.
+cleanup container plus `klotho delete --watch`, which hands off to the `klotho cleanup`
+finisher once the API is gone. The finisher reclaims the cluster's containers, the named
+volumes they mounted, and the network klotho created (labelled `klotho.io/managed`; a
+pre-existing or still-shared network is kept). For CAPD, gate 1 is the cluster label
+(`io.x-k8s.kind.cluster`) and gate 2 a CAPD role label. 100% teardown proven on podman.
 
 ### AWS (CAPA)
 Adopts node zero by tag — klotho must **not** pre-set `providerID` (CAPA fails a machine

@@ -106,6 +106,15 @@ func runList(ctx context.Context, c *cli.Command) error {
 	if c.Bool("nodes") {
 		header += "\tNODES\tREADY"
 	}
+	// The TEARDOWN column appears only when some record is mid-delete or has
+	// unreclaimed resources, so the common listing is unchanged.
+	showTeardown := false
+	for _, r := range rows {
+		showTeardown = showTeardown || r.Teardown != ""
+	}
+	if showTeardown {
+		header += "\tTEARDOWN"
+	}
 	_, _ = fmt.Fprintln(tw, header)
 	now := time.Now()
 	for _, r := range rows {
@@ -129,6 +138,9 @@ func runList(ctx context.Context, c *cli.Command) error {
 			default:
 				line += fmt.Sprintf("\t%d\t%d", r.Nodes.Total, r.Nodes.Ready)
 			}
+		}
+		if showTeardown {
+			line += "\t" + dash(r.Teardown)
 		}
 		_, _ = fmt.Fprintln(tw, line)
 	}

@@ -10,6 +10,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	"github.com/klotho-k8s/klotho/pkg/cluster"
+	"github.com/klotho-k8s/klotho/provider/cleanup"
 )
 
 // Inventory is what Discover reports: the choices a template can be prefilled
@@ -73,6 +74,38 @@ type Provider interface {
 	Plan(ctx context.Context, state *cluster.State) (*Plan, error)
 	// Teardown removes everything in the plan in a safe order.
 	Teardown(ctx context.Context, state *cluster.State, plan *Plan) error
+}
+
+// Cleaner is implemented by an infrastructure provider that supports the
+// teardown finisher (`klotho cleanup`): reclaiming, from outside the cluster and
+// after it is gone, the resources klotho created for it.
+//
+// Cleanup receives a self-contained cleanup.Payload (no access to the original
+// machine or cluster is assumed; credentials come from the host the finisher
+// runs on) and returns what it deleted, kept and could not delete. An
+// implementation is normally a one-liner over the shared finisher loop, which
+// applies the three-gate deletion rule (klotho tag, provider-confirmed owned,
+// not in the BYO denylist), prints the will-delete / will-keep plan first, and
+// verifies zero residue:
+//
+//	func (p *Provider) Cleanup(ctx context.Context, pl cleanup.Payload, o cleanup.Options) (cleanup.Result, error) {
+//		return cleanup.Run(ctx, pl, p.cleanupDriver(), o)
+//	}
+//
+// The provider supplies only the cleanup.Driver: Enumerate (list candidates
+// with tag and ownership evidence and a deletion Order), Delete (idempotent;
+// already-gone is success) and Exists.
+type Cleaner interface {
+	Cleanup(ctx context.Context, p cleanup.Payload, o cleanup.Options) (cleanup.Result, error)
+}
+
+// PayloadEnricher is optionally implemented alongside Cleaner. klotho builds a
+// generic cleanup.Payload at create time (cluster, provider, tag, the resources
+// recorded in state, and a watch hint on the API endpoint); the provider adds
+// what only it knows: Region, Locus, the BYO Denylist and a dependency-ordered
+// Plan. It receives the generic payload and returns the completed one.
+type PayloadEnricher interface {
+	EnrichCleanupPayload(state *cluster.State, base cleanup.Payload) cleanup.Payload
 }
 
 // UserDataLimiter is implemented by an infrastructure provider whose user-data

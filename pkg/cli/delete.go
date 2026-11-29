@@ -95,7 +95,13 @@ func newDeleteCommand() *cli.Command {
 				return err
 			}
 			_ = os.Remove(filepath.Join(a.cfg.CredentialsDir(), name+".json"))
-			_, _ = fmt.Fprintf(stdout(c), "deleted %s\n", name)
+			if _, lerr := klotho.Load(ctx, a.deps(), name); lerr == nil {
+				// A finisher-capable provider keeps the record until `klotho
+				// cleanup` confirms zero residue.
+				_, _ = fmt.Fprintf(stdout(c), "deletion of %s issued; run \"klotho cleanup %s --watch\" to finish and clear the record\n", name, name)
+			} else {
+				_, _ = fmt.Fprintf(stdout(c), "deleted %s\n", name)
+			}
 			// The Hyper-V host agent is shared across every klotho Hyper-V
 			// cluster on this host; the delete above never touched it. Note that
 			// it was left running, and whether other clusters still need it.

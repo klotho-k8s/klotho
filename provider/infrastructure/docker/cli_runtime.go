@@ -51,8 +51,57 @@ func (r *CLIRuntime) EnsureNetwork(ctx context.Context, name string) error {
 	if _, err := r.run(ctx, nil, "network", "inspect", name); err == nil {
 		return nil
 	}
-	_, err := r.run(ctx, nil, "network", "create", name)
+	_, err := r.run(ctx, nil, "network", "create", "--label", ManagedLabelKey+"=true", name)
 	return err
+}
+
+// InspectNetwork implements Runtime. Labels come from `network inspect` (docker
+// and podman both report them; encoding/json matches the Labels/labels key
+// case-insensitively) and attached containers from `ps --filter network=`,
+// which both engines support.
+func (r *CLIRuntime) InspectNetwork(ctx context.Context, name string) (Network, bool, error) {
+	out, err := r.run(ctx, nil, "network", "inspect", name)
+	if err != nil {
+		if strings.Contains(err.Error(), "network not found") || strings.Contains(err.Error(), "No such network") ||
+			strings.Contains(err.Error(), "unable to find network") || strings.Contains(err.Error(), "not found") {
+			return Network{}, false, nil
+		}
+		return Network{}, false, err
+	}
+	var raw []struct {
+		Name   string
+		Labels map[string]string
+	}
+	if err := json.Unmarshal([]byte(out), &raw); err != nil || len(raw) == 0 {
+		return Network{}, false, fmt.Errorf("parsing network inspect of %s: %v", name, err)
+	}
+	n := Network{Name: raw[0].Name, Labels: raw[0].Labels}
+	ps, err := r.run(ctx, nil, "ps", "--all", "--filter", "network="+name, "--format", "{{.Names}}")
+	if err != nil {
+		return Network{}, false, err
+	}
+	for _, line := range strings.Split(strings.TrimSpace(ps), "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			n.Containers = append(n.Containers, strings.Split(line, ",")[0])
+		}
+	}
+	return n, true, nil
+}
+
+// VolumeExists implements Runtime.
+func (r *CLIRuntime) VolumeExists(ctx context.Context, name string) (bool, error) {
+	if name == "" {
+		return false, nil
+	}
+	_, err := r.run(ctx, nil, "volume", "inspect", name)
+	if err == nil {
+		return true, nil
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "no such volume") || strings.Contains(msg, "No such volume") || strings.Contains(msg, "not found") {
+		return false, nil
+	}
+	return false, err
 }
 
 // RunNode implements Runtime.
