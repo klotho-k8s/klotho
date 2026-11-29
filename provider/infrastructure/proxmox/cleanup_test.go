@@ -116,7 +116,7 @@ func TestCleanupThreeGates(t *testing.T) {
 		}
 		return -1
 	}
-	if !(idx("delete-vm 121") < idx("delete-vm 9100") && idx("delete-vm 9100") < idx("delete-volume pve1/local:iso/demo-bootstrap-cidata.iso")) {
+	if idx("delete-vm 121") >= idx("delete-vm 9100") || idx("delete-vm 9100") >= idx("delete-volume pve1/local:iso/demo-bootstrap-cidata.iso") {
 		t.Errorf("deletion order wrong: %v", ops)
 	}
 	if self := idx("delete-lxc 130 force=true"); self < 0 || self < idx("delete-volume pve1/local:iso/demo-bootstrap-cidata.iso") {

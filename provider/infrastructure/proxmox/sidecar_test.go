@@ -441,10 +441,10 @@ func TestProvisionCleanupSidecarToleratesNodeGrantRefused(t *testing.T) {
 func TestProvisionCleanupSidecarReplacesStaleTokens(t *testing.T) {
 	f := newFake()
 	f.tokens = map[string]int64{
-		"klotho-cleanup-demo":  0,                                  // left by an earlier cluster of this name
+		"klotho-cleanup-demo":  0,                                 // left by an earlier cluster of this name
 		"klotho-cleanup-old":   time.Now().Add(-time.Hour).Unix(), // expired, another cluster's
 		"klotho-cleanup-live":  time.Now().Add(time.Hour).Unix(),  // still bounded and live
-		"klotho-cleanup-fresh": 0,                                  // another cluster's, unbounded
+		"klotho-cleanup-fresh": 0,                                 // another cluster's, unbounded
 		"klotho-del-x-1a2b3c":  time.Now().Add(-time.Hour).Unix(), // expired, from the former shell sweep
 		"something-else":       time.Now().Add(-time.Hour).Unix(), // not ours
 	}
@@ -538,11 +538,11 @@ func TestLaunchDeletionSidecarScopesAndStarts(t *testing.T) {
 
 	tok := "root@pam!klotho-cleanup-demo"
 	for _, want := range []string{
-		"/vms/120 PVEVMAdmin " + tok,           // itself
-		"/vms/9100 PVEVMAdmin " + tok,          // the bootstrap VM
-		"/vms/121 PVEVMAdmin " + tok,           // the CAPMOX-created control plane
+		"/vms/120 PVEVMAdmin " + tok,  // itself
+		"/vms/9100 PVEVMAdmin " + tok, // the bootstrap VM
+		"/vms/121 PVEVMAdmin " + tok,  // the CAPMOX-created control plane
 		"/storage/local-lvm PVEDatastoreAdmin " + tok,
-		"/storage/nfs PVEDatastoreAdmin " + tok, // their disks
+		"/storage/nfs PVEDatastoreAdmin " + tok,   // their disks
 		"/storage/local PVEDatastoreAdmin " + tok, // the bootstrap ISO
 		"/nodes/pve1 PVEAuditor " + tok,
 		"/nodes/pve2 PVEAuditor " + tok,
