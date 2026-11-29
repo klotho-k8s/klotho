@@ -34,11 +34,11 @@ func newFakeRuntime() *fakeRuntime {
 		unmanagedNets: map[string]bool{},
 		attached:      map[string]string{},
 		networks:      map[string]bool{},
-		containers: map[string]*Container{},
-		execs:      map[string][][]string{},
-		ports:      map[string]int{},
-		nextIP:     2,
-		nextPort:   35000,
+		containers:    map[string]*Container{},
+		execs:         map[string][][]string{},
+		ports:         map[string]int{},
+		nextIP:        2,
+		nextPort:      35000,
 	}
 }
 

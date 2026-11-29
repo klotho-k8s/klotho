@@ -113,7 +113,7 @@ func runCleanup(ctx context.Context, c *cli.Command) error {
 	if err != nil {
 		return err
 	}
-	provider, cp := providerProxmox, cpKubeadm
+	provider, cp := "", cpKubeadm
 	if payload != nil {
 		provider = payload.Provider
 	} else {

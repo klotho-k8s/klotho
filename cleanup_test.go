@@ -127,7 +127,7 @@ func TestCleanupRefusesWhileClusterAnswers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 	payload := *h.store.state("demo").Cleanup
 	payload.Watch = cleanup.WatchHint{Kind: cleanup.WatchTCP, Address: ln.Addr().String()}
 	_, err = Cleanup(t.Context(), h.deps, "demo", CleanupOptions{Payload: &payload})
