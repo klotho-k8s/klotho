@@ -4,10 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/netip"
 	"os"
@@ -20,6 +20,7 @@ import (
 	gp "github.com/luthermonson/go-proxmox"
 
 	"github.com/klotho-k8s/klotho/pkg/cluster"
+	"github.com/klotho-k8s/klotho/provider/cleanup"
 	"github.com/klotho-k8s/klotho/provider/infrastructure"
 )
 
@@ -150,7 +151,7 @@ func (p *Provider) ProvisionCleanupSidecar(ctx context.Context, state *cluster.S
 	if existing, err := p.findSidecars(ctx, state.Spec.Name); err == nil && len(existing) > 0 {
 		return nil
 	}
-	_, err := p.createSidecar(ctx, &state.Spec)
+	_, err := p.createSidecar(ctx, state)
 	return err
 }
 
@@ -183,11 +184,11 @@ func (p *Provider) LaunchDeletionSidecar(ctx context.Context, state *cluster.Sta
 		// Provisioned stopped, like at create, so the token is scoped to the
 		// cluster's resources below before the finisher ever runs.
 		p.log().Info("no cleanup sidecar found for the cluster; provisioning one now", "cluster", name)
-		if sc, err = p.createSidecar(ctx, &state.Spec); err != nil {
+		if sc, err = p.createSidecar(ctx, state); err != nil {
 			return err
 		}
 	}
-	if err := p.scopeSidecarToken(ctx, name, sc); err != nil {
+	if err := p.scopeSidecarToken(ctx, state, sc); err != nil {
 		return err
 	}
 	if sc.status == "running" {
@@ -207,10 +208,11 @@ func (p *Provider) LaunchDeletionSidecar(ctx context.Context, state *cluster.Sta
 // stopped, and returns it. The one-shot template is removed again right after
 // the container is created: the rootfs is extracted from it then and it is
 // never needed again.
-func (p *Provider) createSidecar(ctx context.Context, spec *cluster.Spec) (*sidecar, error) {
+func (p *Provider) createSidecar(ctx context.Context, state *cluster.State) (*sidecar, error) {
 	if p.cfg.URL == "" || p.cfg.TokenID == "" || p.cfg.Secret == "" {
 		return nil, errorf("cleanup sidecar needs the Proxmox URL and token; configure proxmox.url/tokenId/secret")
 	}
+	spec := &state.Spec
 	name := spec.Name
 	// The binary first: it is the one input that depends on the host, so a
 	// host that cannot supply it fails before anything is created.
@@ -269,7 +271,7 @@ func (p *Provider) createSidecar(ctx context.Context, spec *cluster.Spec) (*side
 	}
 
 	net := p.sidecarNetwork(spec)
-	payload := p.sidecarPayload(name, node, vmid)
+	payload := p.sidecarPayload(state, node, vmid)
 	files, err := p.sidecarFiles(bin, payload, cred, net)
 	if err != nil {
 		return nil, err
@@ -301,33 +303,48 @@ func (p *Provider) createSidecar(ctx context.Context, spec *cluster.Spec) (*side
 	return &sidecar{node: node, vmid: vmid, name: SidecarHostname(name), status: "stopped"}, nil
 }
 
-// sidecarPayload is the CleanupPayload baked into the sidecar: the cluster,
-// the denylist from configuration, and the sidecar's own identity so the
-// finisher can delete it last.
-func (p *Provider) sidecarPayload(name, node string, vmid int) infrastructure.CleanupPayload {
-	return infrastructure.CleanupPayload{
-		Cluster:  name,
-		Provider: ProviderName,
-		Tag:      Tag(name),
-		Denylist: append([]string(nil), p.cfg.Sidecar.Denylist...),
-		Watch: infrastructure.CleanupWatch{
-			PollSeconds:    DefaultCleanupPollSeconds,
-			StableRounds:   DefaultCleanupStableRounds,
-			MaxWaitSeconds: DefaultCleanupMaxWaitSeconds,
-		},
-		ProviderData: map[string]string{
-			PayloadSidecarNode: node,
-			PayloadSidecarVMID: strconv.Itoa(vmid),
-		},
+// sidecarPayload is the cleanup.Payload baked into the sidecar: the cluster's
+// teardown record (the one the orchestrator wrote to state, or an equivalent
+// built here: cluster, provider, klotho tag, a TCP watch on the API endpoint,
+// enriched with the configured denylist), plus the sidecar's own identity in
+// the locus so the finisher deletes it last.
+func (p *Provider) sidecarPayload(state *cluster.State, node string, vmid int) cleanup.Payload {
+	var pl cleanup.Payload
+	if state.Cleanup != nil {
+		pl = *state.Cleanup
+	} else {
+		pl = cleanup.Payload{
+			Version:  cleanup.PayloadVersion,
+			Cluster:  state.Spec.Name,
+			Provider: ProviderName,
+			Tag:      cleanup.TagFor(state.Spec.Name),
+			Watch:    cleanup.WatchHint{Kind: cleanup.WatchNone},
+		}
+		ep := state.Endpoint
+		if state.ClientEndpoint.Host != "" {
+			ep = state.ClientEndpoint
+		}
+		if ep.Host != "" && ep.Port != 0 {
+			pl.Watch = cleanup.WatchHint{Kind: cleanup.WatchTCP, Address: net.JoinHostPort(ep.Host, strconv.Itoa(ep.Port))}
+		}
+		pl = p.EnrichCleanupPayload(state, pl)
 	}
+	locus := make(map[string]string, len(pl.Locus)+2)
+	for k, v := range pl.Locus {
+		locus[k] = v
+	}
+	locus[LocusSidecarNode] = node
+	locus[LocusSidecarVMID] = strconv.Itoa(vmid)
+	pl.Locus = locus
+	return pl
 }
 
 // sidecarFiles renders everything baked into the rootfs besides the base
 // image: the klotho binary, the init shim, the payload, the credential and
 // network (an env file), a klotho configuration, and the CA when one is
 // configured.
-func (p *Provider) sidecarFiles(bin []byte, payload infrastructure.CleanupPayload, cred sidecarCredential, net sidecarNet) ([]rootfsFile, error) {
-	payloadJSON, err := json.MarshalIndent(payload, "", "  ")
+func (p *Provider) sidecarFiles(bin []byte, payload cleanup.Payload, cred sidecarCredential, net sidecarNet) ([]rootfsFile, error) {
+	payloadJSON, err := payload.Marshal()
 	if err != nil {
 		return nil, fmt.Errorf("encoding the cleanup payload: %w", err)
 	}
@@ -734,7 +751,8 @@ func (p *Provider) revokeSidecarToken(ctx context.Context, clusterName string) {
 // storages holding the bootstrap ISO, and the nodes involved (read-only). It
 // then bounds the token's remaining lifetime. A sidecar that carries the
 // cluster token (no minted token exists) needs no scoping and is left alone.
-func (p *Provider) scopeSidecarToken(ctx context.Context, clusterName string, sc *sidecar) error {
+func (p *Provider) scopeSidecarToken(ctx context.Context, state *cluster.State, sc *sidecar) error {
+	clusterName := state.Spec.Name
 	userID, _, ok := strings.Cut(p.cfg.TokenID, "!")
 	if !ok || userID == "" {
 		return nil
@@ -748,37 +766,59 @@ func (p *Provider) scopeSidecarToken(ctx context.Context, clusterName string, sc
 		return nil
 	}
 	tokenID := userID + "!" + tokenName
-	tag := Tag(clusterName)
-	deny := newDenylist(p.cfg.Sidecar.Denylist)
 
-	vms, err := p.taggedVMs(ctx, tag)
+	// The same enumeration and gates the finisher will apply, minus the wait
+	// for Cluster API: what would be deleted now is what the token may reach.
+	payload := p.sidecarPayload(state, sc.node, sc.vmid)
+	cands, err := (&finisherDriver{p: p}).Enumerate(ctx, payload)
 	if err != nil {
-		return fmt.Errorf("listing the cluster's VMs to scope the sidecar token: %w", err)
+		return fmt.Errorf("listing the cluster's resources to scope the sidecar token: %w", err)
 	}
-	grants := map[string]string{
-		"/vms/" + strconv.Itoa(sc.vmid): roleVMAdmin,
-		"/nodes/" + sc.node:             roleAuditor,
+	guests, err := p.resources(ctx, resourceVM)
+	if err != nil {
+		return fmt.Errorf("listing guests to scope the sidecar token: %w", err)
 	}
-	for _, v := range vms {
-		if vmKeepReason(v, clusterName, tag, deny) != "" {
-			continue
-		}
-		grants["/vms/"+strconv.FormatUint(v.VMID, 10)] = roleVMAdmin
-		grants["/nodes/"+v.Node] = roleAuditor
-		// The VM's disks: destroying a VM frees them on their storage.
-		if cfg, err := p.readVMConfig(ctx, v.Node, int(v.VMID)); err == nil {
-			for _, st := range diskStorages(cfg) {
-				grants["/storage/"+st] = roleDatastoreAdmin
-			}
-		}
+	nodeOf := map[string]*gp.ClusterResource{}
+	for _, g := range guests {
+		nodeOf[strconv.FormatUint(g.VMID, 10)] = g
 	}
 	isos, err := p.findISOs(ctx, clusterName)
 	if err != nil {
 		return fmt.Errorf("locating the bootstrap ISO to scope the sidecar token: %w", err)
 	}
-	for _, iso := range isos {
-		grants["/storage/"+iso.storage] = roleDatastoreAdmin
-		grants["/nodes/"+iso.node] = roleAuditor
+	grants := map[string]string{
+		"/vms/" + strconv.Itoa(sc.vmid): roleVMAdmin,
+		"/nodes/" + sc.node:             roleAuditor,
+	}
+	for _, c := range cands {
+		if cleanup.Decide(payload, c).Action != cleanup.ActionDelete {
+			continue
+		}
+		switch c.Kind {
+		case ResourceKindVM, ResourceKindSidecar:
+			grants["/vms/"+c.ID] = roleVMAdmin
+			g := nodeOf[c.ID]
+			if g == nil {
+				continue
+			}
+			grants["/nodes/"+g.Node] = roleAuditor
+			if c.Kind != ResourceKindVM {
+				continue
+			}
+			// The VM's disks: destroying a VM frees them on their storage.
+			if cfg, err := p.readVMConfig(ctx, g.Node, int(g.VMID)); err == nil {
+				for _, st := range diskStorages(cfg) {
+					grants["/storage/"+st] = roleDatastoreAdmin
+				}
+			}
+		case ResourceKindISO:
+			for _, iso := range isos {
+				if iso.volid == c.ID {
+					grants["/storage/"+iso.storage] = roleDatastoreAdmin
+					grants["/nodes/"+iso.node] = roleAuditor
+				}
+			}
+		}
 	}
 	paths := make([]string, 0, len(grants))
 	for path := range grants {

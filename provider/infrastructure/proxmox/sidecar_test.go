@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"strings"
@@ -13,7 +12,7 @@ import (
 	"time"
 
 	"github.com/klotho-k8s/klotho/pkg/cluster"
-	"github.com/klotho-k8s/klotho/provider/infrastructure"
+	"github.com/klotho-k8s/klotho/provider/cleanup"
 )
 
 var errPermissionDenied = errors.New("permission check failed (/access/users, User.Modify)")
@@ -231,7 +230,10 @@ func sidecarProvider(t *testing.T, f *fake) *Provider {
 }
 
 func sidecarState() *cluster.State {
-	return &cluster.State{Spec: cluster.Spec{Name: "demo", Provider: ProviderName}}
+	return &cluster.State{
+		Spec:     cluster.Spec{Name: "demo", Provider: ProviderName},
+		Endpoint: cluster.Endpoint{Host: "192.168.1.250", Port: 6443},
+	}
 }
 
 // sidecarTemplate returns the (dropped) one-shot template the provider
@@ -315,21 +317,24 @@ func TestProvisionCleanupSidecar(t *testing.T) {
 	if files[sidecarBinaryPath] != string(fakeELF) {
 		t.Errorf("klotho binary not baked in")
 	}
-	if !strings.Contains(files[sidecarInitPath], "klotho cleanup --from-payload") {
-		t.Errorf("init shim does not run klotho cleanup: %q", files[sidecarInitPath])
+	if !strings.Contains(files[sidecarInitPath], `klotho cleanup --from-payload "$PAYLOAD" --watch`) || !strings.Contains(files[sidecarInitPath], "--yes") {
+		t.Errorf("init shim does not run klotho cleanup --watch --yes: %q", files[sidecarInitPath])
 	}
 	if strings.Contains(files[sidecarInitPath], "/cluster/resources") {
 		t.Errorf("init shim still carries sweep logic")
 	}
-	var payload infrastructure.CleanupPayload
-	if err := json.Unmarshal([]byte(files[sidecarPayloadPath]), &payload); err != nil {
-		t.Fatalf("payload: %v", err)
+	payload, err := cleanup.Parse([]byte(files[sidecarPayloadPath]))
+	if err != nil {
+		t.Fatalf("baked payload does not parse as a canonical cleanup payload: %v", err)
 	}
-	if payload.Cluster != "demo" || payload.Provider != ProviderName || payload.Tag != "klotho-demo" {
+	if payload.Cluster != "demo" || payload.Provider != ProviderName || payload.Tag != cleanup.TagFor("demo") {
 		t.Errorf("payload = %+v", payload)
 	}
-	if payload.ProviderData[PayloadSidecarNode] != "pve1" || payload.ProviderData[PayloadSidecarVMID] != "120" {
-		t.Errorf("payload does not name the sidecar itself: %v", payload.ProviderData)
+	if payload.Watch.Kind != cleanup.WatchTCP || payload.Watch.Address != "192.168.1.250:6443" {
+		t.Errorf("payload watch = %+v, want a TCP watch on the API endpoint", payload.Watch)
+	}
+	if payload.Locus[LocusSidecarNode] != "pve1" || payload.Locus[LocusSidecarVMID] != "120" {
+		t.Errorf("payload locus does not name the sidecar itself: %v", payload.Locus)
 	}
 	env := files[sidecarEnvPath]
 	if !strings.Contains(env, "export KLOTHO_PROXMOX_TOKEN_ID='root@pam!klotho-cleanup-demo'") {

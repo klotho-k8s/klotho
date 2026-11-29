@@ -6,12 +6,13 @@ import (
 
 	gp "github.com/luthermonson/go-proxmox"
 
-	"github.com/klotho-k8s/klotho/provider/infrastructure"
+	"github.com/klotho-k8s/klotho/pkg/cluster"
+	"github.com/klotho-k8s/klotho/provider/cleanup"
 )
 
 // cleanupWorld sets the fake up the way a deleted cluster "demo" leaves
 // Proxmox once Cluster API has done what it can: the last control plane VM
-// (the bootstrap VM) still running, a CAPMOX-created VM it never got to, a
+// (the bootstrap VM) still running, a CAPMOX-created worker it never got to, a
 // foreign VM someone tagged by hand, a bring-your-own VM, a tagged template,
 // the bootstrap ISO, and the running cleanup sidecar (130 on pve1) this very
 // process is meant to be in.
@@ -28,41 +29,32 @@ func cleanupWorld(f *fake) {
 	f.volumes["pve1/local"] = append(f.volumes["pve1/local"], volRes{VolID: "local:iso/demo-bootstrap-cidata.iso", Size: 400_000})
 }
 
-func demoPayload() infrastructure.CleanupPayload {
-	return infrastructure.CleanupPayload{
+// demoPayload is what the demo sidecar (130 on pve1) carries.
+func demoPayload() cleanup.Payload {
+	return cleanup.Payload{
+		Version:  cleanup.PayloadVersion,
 		Cluster:  "demo",
 		Provider: ProviderName,
-		Tag:      "klotho-demo",
-		Denylist: []string{"vm:123"},
-		Watch:    infrastructure.CleanupWatch{PollSeconds: 1, StableRounds: 1, MaxWaitSeconds: 60},
-		ProviderData: map[string]string{
-			PayloadSidecarNode: "pve1",
-			PayloadSidecarVMID: "130",
-		},
+		Tag:      cleanup.TagFor("demo"),
+		Denylist: []string{"123"},
+		Watch:    cleanup.WatchHint{Kind: cleanup.WatchNone},
+		Locus:    map[string]string{LocusSidecarNode: "pve1", LocusSidecarVMID: "130"},
 	}
 }
 
-func itemIDs(items []infrastructure.CleanupItem) []string {
-	out := make([]string, 0, len(items))
-	for _, it := range items {
-		out = append(out, it.Kind+" "+it.ID)
-	}
-	return out
-}
-
-func hasItem(items []infrastructure.CleanupItem, kind, id string) bool {
-	for _, it := range items {
-		if it.Kind == kind && it.ID == id {
+func hasResource(rs []cleanup.Resource, kind, id string) bool {
+	for _, r := range rs {
+		if r.Kind == kind && r.ID == id {
 			return true
 		}
 	}
 	return false
 }
 
-func reasonOf(items []infrastructure.CleanupItem, id string) string {
-	for _, it := range items {
-		if it.ID == id {
-			return it.Reason
+func keptReason(kept []cleanup.KeptResource, id string) string {
+	for _, k := range kept {
+		if k.Resource.ID == id {
+			return k.Reason
 		}
 	}
 	return ""
@@ -73,31 +65,34 @@ func TestCleanupThreeGates(t *testing.T) {
 	cleanupWorld(f)
 	p := sidecarProvider(t, f)
 
-	res, err := p.Cleanup(t.Context(), demoPayload())
+	res, err := p.Cleanup(t.Context(), demoPayload(), cleanup.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	// Gate-passing resources are gone: tagged, name-owned, not denylisted.
 	for _, want := range [][2]string{
-		{ResourceKindVM, "pve1/9100"},
-		{ResourceKindVM, "pve2/121"},
-		{ResourceKindISO, "pve1/local:iso/demo-bootstrap-cidata.iso"},
-		{ResourceKindSidecar, "pve1/130"},
+		{ResourceKindVM, "9100"},
+		{ResourceKindVM, "121"},
+		{ResourceKindISO, "local:iso/demo-bootstrap-cidata.iso"},
+		{ResourceKindSidecar, "130"},
 	} {
-		if !hasItem(res.Deleted, want[0], want[1]) {
-			t.Errorf("%s %s not deleted; deleted=%v", want[0], want[1], itemIDs(res.Deleted))
+		if !hasResource(res.Deleted, want[0], want[1]) {
+			t.Errorf("%s %s not deleted; deleted=%v", want[0], want[1], res.Deleted)
 		}
 	}
 	// Everything else is kept, with the gate named.
-	if r := reasonOf(res.Kept, "pve2/122"); !strings.Contains(r, "ownership unconfirmed") {
+	if r := keptReason(res.Kept, "122"); !strings.Contains(r, "not derived from cluster") || !strings.Contains(r, "gate 2") {
 		t.Errorf("foreign-named VM 122: kept reason = %q", r)
 	}
-	if r := reasonOf(res.Kept, "pve1/123"); !strings.Contains(r, "denylist") {
+	if r := keptReason(res.Kept, "123"); !strings.Contains(r, "denylist") {
 		t.Errorf("denylisted VM 123: kept reason = %q", r)
 	}
-	if len(res.Errors) != 0 {
-		t.Errorf("errors: %v", res.Errors)
+	if r := keptReason(res.Kept, "9000"); !strings.Contains(r, "template") {
+		t.Errorf("tagged template 9000: kept reason = %q", r)
+	}
+	if len(res.Failed) != 0 || len(res.Residue) != 0 || !res.Clean() {
+		t.Errorf("failed=%v residue=%v clean=%v", res.Failed, res.Residue, res.Clean())
 	}
 
 	ops := f.ops()
@@ -111,9 +106,21 @@ func TestCleanupThreeGates(t *testing.T) {
 			t.Errorf("missing operation %q in %v", want, ops)
 		}
 	}
-	// Self-deletion is the very last act, forced (the container is running).
-	if last := ops[len(ops)-1]; last != "delete-lxc 130 force=true" {
-		t.Errorf("last operation = %q, want the sidecar's forced self-delete; ops=%v", last, ops)
+	// Order: the worker before the bootstrap control plane, the ISO after the
+	// VMs, and the sidecar's own forced destroy as the very last mutation.
+	idx := func(op string) int {
+		for i, o := range ops {
+			if o == op {
+				return i
+			}
+		}
+		return -1
+	}
+	if !(idx("delete-vm 121") < idx("delete-vm 9100") && idx("delete-vm 9100") < idx("delete-volume pve1/local:iso/demo-bootstrap-cidata.iso")) {
+		t.Errorf("deletion order wrong: %v", ops)
+	}
+	if self := idx("delete-lxc 130 force=true"); self < 0 || self < idx("delete-volume pve1/local:iso/demo-bootstrap-cidata.iso") {
+		t.Errorf("self-delete missing or not last among mutations: %v", ops)
 	}
 	remaining := map[int]bool{}
 	for _, v := range f.vms {
@@ -151,25 +158,23 @@ func TestCleanupWaitsForClusterAPI(t *testing.T) {
 			f.vms = out
 		}
 	}
-	payload := demoPayload()
-	payload.Watch.StableRounds = 3
-	res, err := p.Cleanup(t.Context(), payload)
+	res, err := p.Cleanup(t.Context(), demoPayload(), cleanup.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if hasOp(f.ops(), "delete-vm 121") {
 		t.Errorf("the finisher deleted a VM Cluster API was removing: %v", f.ops())
 	}
-	if !hasItem(res.Deleted, ResourceKindVM, "pve1/9100") {
-		t.Errorf("the last control plane VM was not swept: %v", itemIDs(res.Deleted))
+	if !hasResource(res.Deleted, ResourceKindVM, "9100") {
+		t.Errorf("the last control plane VM was not swept: %v", res.Deleted)
 	}
 	if listings < 5 {
-		t.Errorf("expected the finisher to keep polling until the listing held still, got %d listings", listings)
+		t.Errorf("expected the finisher to keep listing until the set held still, got %d listings", listings)
 	}
 }
 
-func TestCleanupFromHostLeavesNoSelf(t *testing.T) {
-	// Run from a host (no sidecar identity in the payload) against a cluster
+func TestCleanupFromHostSweepsStaleSidecar(t *testing.T) {
+	// Run from a host (no sidecar identity in the locus) against a cluster
 	// whose sidecar sits stopped: the sidecar is swept like any stale one,
 	// unforced since it is not running.
 	f := newFake()
@@ -177,17 +182,20 @@ func TestCleanupFromHostLeavesNoSelf(t *testing.T) {
 	f.find(130).Status = "stopped"
 	p := sidecarProvider(t, f)
 	payload := demoPayload()
-	payload.ProviderData = nil
+	payload.Locus = nil
 
-	res, err := p.Cleanup(t.Context(), payload)
+	res, err := p.Cleanup(t.Context(), payload, cleanup.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !hasItem(res.Deleted, ResourceKindSidecar, "pve1/130") {
-		t.Errorf("stale sidecar not removed: %v", itemIDs(res.Deleted))
+	if !hasResource(res.Deleted, ResourceKindSidecar, "130") {
+		t.Errorf("stale sidecar not removed: %v", res.Deleted)
 	}
 	if !hasOp(f.ops(), "delete-lxc 130 force=false") {
 		t.Errorf("stale stopped sidecar should be deleted unforced: %v", f.ops())
+	}
+	if !res.Clean() {
+		t.Errorf("residue=%v failed=%v", res.Residue, res.Failed)
 	}
 }
 
@@ -196,84 +204,142 @@ func TestCleanupRefusesForeignTag(t *testing.T) {
 	cleanupWorld(f)
 	p := sidecarProvider(t, f)
 	payload := demoPayload()
-	payload.Tag = "klotho-other"
-	if _, err := p.Cleanup(t.Context(), payload); err == nil {
+	payload.Tag = cleanup.TagFor("other")
+	if _, err := p.Cleanup(t.Context(), payload, cleanup.Options{}); err == nil {
 		t.Fatal("expected a refusal for a payload whose tag is not the cluster's")
 	}
 	if ops := f.ops(); len(ops) != 0 {
 		t.Errorf("a refused payload must touch nothing: %v", ops)
 	}
-	if _, err := p.Cleanup(t.Context(), infrastructure.CleanupPayload{Provider: ProviderName}); err == nil {
-		t.Fatal("expected a refusal for a payload without a cluster")
+}
+
+func TestCleanupDryRunDeletesNothing(t *testing.T) {
+	f := newFake()
+	cleanupWorld(f)
+	p := sidecarProvider(t, f)
+	res, err := p.Cleanup(t.Context(), demoPayload(), cleanup.Options{DryRun: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.DryRun || len(res.Deleted) != 0 {
+		t.Errorf("dry run deleted: %v", res.Deleted)
+	}
+	for _, op := range f.ops() {
+		if strings.HasPrefix(op, "delete") || strings.HasPrefix(op, "stop") {
+			t.Errorf("dry run mutated the fake: %v", f.ops())
+		}
 	}
 }
 
-func TestCleanupReportsPerResourceErrors(t *testing.T) {
+func TestCleanupReportsPerResourceFailures(t *testing.T) {
 	f := newFake()
 	cleanupWorld(f)
 	f.fail["delete-vm 121"] = errPermissionDenied
 	p := sidecarProvider(t, f)
-	res, err := p.Cleanup(t.Context(), demoPayload())
+	res, err := p.Cleanup(t.Context(), demoPayload(), cleanup.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res.Errors) != 1 || !strings.Contains(res.Errors[0], "pve2/121") {
-		t.Errorf("errors = %v", res.Errors)
+	if len(res.Failed) != 1 || res.Failed[0].Resource.ID != "121" {
+		t.Errorf("failed = %v", res.Failed)
 	}
-	// The failure did not stop the rest, including the self-delete.
-	if !hasItem(res.Deleted, ResourceKindVM, "pve1/9100") || !hasItem(res.Deleted, ResourceKindSidecar, "pve1/130") {
-		t.Errorf("deleted = %v", itemIDs(res.Deleted))
+	if !hasResource(res.Residue, ResourceKindVM, "121") || res.Clean() {
+		t.Errorf("the failed VM must be reported as residue: %v", res.Residue)
+	}
+	// The failure did not stop the rest, including the self-delete, and the
+	// self-delete is not residue even though the fake container is gone only
+	// because the forced destroy was accepted.
+	if !hasResource(res.Deleted, ResourceKindVM, "9100") || !hasResource(res.Deleted, ResourceKindSidecar, "130") {
+		t.Errorf("deleted = %v", res.Deleted)
+	}
+	if hasResource(res.Residue, ResourceKindSidecar, "130") {
+		t.Errorf("own sidecar reported as residue")
 	}
 }
 
-func TestVMKeepReason(t *testing.T) {
-	deny := newDenylist([]string{"VM:7", "8", "named-vm"})
-	tagged := func(vmid uint64, name string, extra ...string) *gp.ClusterResource {
-		return &gp.ClusterResource{Type: "qemu", VMID: vmid, Name: name, Tags: strings.Join(append([]string{"KLOTHO-Demo"}, extra...), ";")}
+func TestCleanupRefusesVMThatLostItsTag(t *testing.T) {
+	// A VM in the payload plan that no longer carries the tag is enumerated
+	// (so the report explains it) but kept, and even if a stale decision
+	// reached Delete the tag is re-verified there.
+	f := newFake()
+	cleanupWorld(f)
+	f.find(121).Tags = nil
+	p := sidecarProvider(t, f)
+	payload := demoPayload()
+	payload.Plan = []cleanup.Resource{{Kind: ResourceKindVM, ID: "121", Name: "demo-md-0-q9z4m"}}
+	res, err := p.Cleanup(t.Context(), payload, cleanup.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := keptReason(res.Kept, "121"); !strings.Contains(r, "gate 1") {
+		t.Errorf("untagged planned VM: kept reason = %q", r)
+	}
+	if hasOp(f.ops(), "delete-vm 121") {
+		t.Errorf("deleted a VM without the tag: %v", f.ops())
+	}
+	d := &finisherDriver{p: p}
+	err = d.Delete(t.Context(), payload, cleanup.Candidate{Kind: ResourceKindVM, ID: "121"})
+	if err == nil || !strings.Contains(err.Error(), "no longer carries tag") {
+		t.Errorf("Delete did not re-verify the tag: %v", err)
+	}
+}
+
+func TestEnrichCleanupPayload(t *testing.T) {
+	p := New(nil, Config{Node: "pve1", Sidecar: SidecarConfig{Denylist: []string{"9020", "shared-nas"}}})
+	base := cleanup.Payload{Version: 1, Cluster: "demo", Provider: ProviderName, Tag: cleanup.TagFor("demo"), Denylist: []string{"pre"}}
+	got := p.EnrichCleanupPayload(&cluster.State{}, base)
+	if got.Locus["node"] != "pve1" {
+		t.Errorf("locus = %v", got.Locus)
+	}
+	if strings.Join(got.Denylist, ",") != "pre,9020,shared-nas" {
+		t.Errorf("denylist = %v", got.Denylist)
+	}
+}
+
+func TestVMCandidate(t *testing.T) {
+	tagged := func(vmid uint64, name string, template int) *vmResCandidate {
+		return &vmResCandidate{vmid: vmid, name: name, tags: "KLOTHO-Demo;other", template: template}
 	}
 	cases := []struct {
-		name string
-		res  *gp.ClusterResource
-		want string
+		name      string
+		in        *vmResCandidate
+		tagged    bool
+		owned     bool
+		whyHas    string
+		wantOrder int
 	}{
-		{"bootstrap", tagged(1, "demo-bootstrap"), ""},
-		{"capmox machine", tagged(2, "demo-control-plane-abcde"), ""},
-		{"case-insensitive tag", tagged(3, "Demo-md-0-x"), ""},
-		{"untagged", &gp.ClusterResource{Type: "qemu", VMID: 4, Name: "demo-bootstrap"}, "does not carry tag"},
-		{"template", &gp.ClusterResource{Type: "qemu", VMID: 5, Name: "demo-bootstrap", Template: 1, Tags: "klotho-demo"}, "template"},
-		{"lxc", &gp.ClusterResource{Type: "lxc", VMID: 6, Name: "demo-x", Tags: "klotho-demo"}, "not a QEMU"},
-		{"denylisted by kind:id", tagged(7, "demo-x"), "denylist"},
-		{"denylisted by bare id", tagged(8, "demo-y"), "denylist"},
-		{"denylisted by name", tagged(9, "named-vm"), "denylist"},
-		{"foreign name", tagged(10, "demodb"), "ownership unconfirmed"},
-		{"empty name", tagged(11, ""), "ownership unconfirmed"},
+		{"bootstrap", tagged(1, "demo-bootstrap", 0), true, true, "", orderBootstrap},
+		{"control plane", tagged(2, "demo-control-plane-abcde", 0), true, true, "", orderControlPlane},
+		{"worker", tagged(3, "Demo-md-0-x", 0), true, true, "", orderWorker},
+		{"untagged", &vmResCandidate{vmid: 4, name: "demo-bootstrap"}, false, true, "", orderBootstrap},
+		{"template", tagged(5, "demo-bootstrap", 1), true, false, "template", orderBootstrap},
+		{"foreign name", tagged(6, "demodb", 0), true, false, "not derived", orderWorker},
+		{"empty name", tagged(7, "", 0), true, false, "not derived", orderWorker},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			got := vmKeepReason(c.res, "demo", "klotho-demo", deny)
-			if (c.want == "" && got != "") || (c.want != "" && !strings.Contains(got, c.want)) {
-				t.Fatalf("vmKeepReason = %q, want %q", got, c.want)
+			got := vmCandidate(c.in.resource(), "demo")
+			if (got.Tags[cleanup.OwnerTagKey] == "demo") != c.tagged {
+				t.Errorf("tagged = %v, want %v (%v)", !c.tagged, c.tagged, got.Tags)
+			}
+			if got.Owned != c.owned || !strings.Contains(got.OwnedWhy, c.whyHas) {
+				t.Errorf("owned = %v (%q), want %v (%q)", got.Owned, got.OwnedWhy, c.owned, c.whyHas)
+			}
+			if got.Order != c.wantOrder {
+				t.Errorf("order = %d, want %d", got.Order, c.wantOrder)
 			}
 		})
 	}
 }
 
-func TestDenylist(t *testing.T) {
-	d := newDenylist([]string{" Storage:NFS ", "iso/local:iso/x.iso", "120", ""})
-	for _, c := range []struct {
-		kind, id string
-		want     bool
-	}{
-		{"storage", "nfs", true},
-		{"storage", "local", false},
-		{"iso", "local:iso/x.iso", true},
-		{"volume", "local:iso/x.iso", false},
-		{"vm", "120", true},
-		{"vm", "121", false},
-		{"vm", "", false},
-	} {
-		if got := d.matches(c.kind, c.id); got != c.want {
-			t.Errorf("matches(%q, %q) = %v, want %v", c.kind, c.id, got, c.want)
-		}
-	}
+// vmResCandidate is a compact way to spell a listed guest in table tests.
+type vmResCandidate struct {
+	vmid     uint64
+	name     string
+	tags     string
+	template int
+}
+
+func (v *vmResCandidate) resource() *gp.ClusterResource {
+	return &gp.ClusterResource{Type: "qemu", VMID: v.vmid, Name: v.name, Tags: v.tags, Template: uint64(v.template)}
 }

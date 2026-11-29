@@ -89,18 +89,26 @@ create/delete cycles on a live Proxmox VE 9.x cluster.
 
 **Teardown finisher.** The finisher is `klotho cleanup`, one Go code path that reclaims
 what klotho and CAPMOX created for a cluster from outside it (`klotho cleanup <name>` from
-any host, or `klotho cleanup --from-payload <file>`). On Proxmox the host that runs it after
-klotho has exited is the **cleanup sidecar**: a tiny unprivileged Alpine LXC that `klotho
-create` provisions next to the cluster (stopped) carrying the klotho binary, the cluster's
-`CleanupPayload` and a credential, and that a fire-and-forget `klotho delete` simply starts.
-Its init runs `klotho cleanup --from-payload /etc/klotho/cleanup.json`; no shell sweep.
+any host, or `klotho cleanup --from-payload <file>`); the Proxmox provider supplies only
+the `cleanup.Driver` (enumerate with gate evidence, delete, exists). On Proxmox the host
+that runs it after klotho has exited is the **cleanup sidecar**: a tiny unprivileged Alpine
+LXC that `klotho create` provisions next to the cluster (stopped) carrying the klotho
+binary, the cluster's cleanup payload and a credential, and that a fire-and-forget
+`klotho delete` simply starts. Its init runs
+`klotho cleanup --from-payload /etc/klotho/cleanup.json --watch --yes`: it waits for the
+cluster API to stay gone, lets the VM set hold still (Cluster API has done what it can),
+then sweeps. No shell sweep. The state record stays flagged `deleting` until a
+`klotho cleanup <name>` from a host confirms zero residue (it finds nothing left and
+removes the record).
 
 - *Three gates, fail-safe.* A VM is destroyed only if it (1) carries the cluster tag
-  `klotho-<name>`, (2) is confirmed owned — its name is the bootstrap VM's or derives from
-  the cluster name the way CAPMOX names machines (`<name>-...`), and (3) is not in the
-  bring-your-own denylist (`proxmox.sidecar.denylist`, e.g. `vm:120`). Templates are never
-  touched; anything that fails a gate is kept and reported with the reason. The bootstrap
-  ISO is freed by name.
+  `klotho-<name>` (Proxmox's spelling of `klotho.io/cluster=<name>`), (2) is confirmed
+  owned — its name is the bootstrap VM's or derives from the cluster name the way CAPMOX
+  names machines (`<name>-...`), and (3) is not in the bring-your-own denylist
+  (`proxmox.sidecar.denylist`: VMIDs, VM names or volume IDs). Templates are never touched;
+  anything that fails a gate is kept and reported with the gate. Workers go before control
+  planes, then the bootstrap ISO (owned by its name), then stale sidecars, then the sidecar
+  itself.
 - *Scoped credential.* At create, klotho mints a privilege-separated API token for the
   cluster whose only ACL is the sidecar's own container. At delete it widens that ACL to
   exactly the VMs that pass the three gates, the storages their disks and the ISO live on,

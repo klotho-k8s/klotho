@@ -38,9 +38,12 @@ else
 	udhcpc -i eth0 -n -q >/dev/null 2>&1 || true
 fi
 
+# --watch: wait until the cluster's API has stayed gone for the payload's
+# grace window (Cluster API has then done what it can) before sweeping; the
+# timeout bounds a delete that never completes. --yes: no human here.
 PAYLOAD=${KLOTHO_PAYLOAD:-/etc/klotho/cleanup.json}
-log "running: klotho cleanup --from-payload $PAYLOAD"
-/usr/local/bin/klotho cleanup --from-payload "$PAYLOAD"
+log "running: klotho cleanup --from-payload $PAYLOAD --watch --watch-timeout 1h --yes"
+/usr/local/bin/klotho cleanup --from-payload "$PAYLOAD" --watch --watch-timeout 1h --yes
 rc=$?
 log "klotho cleanup exited with status $rc"
 
