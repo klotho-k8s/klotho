@@ -142,7 +142,20 @@ Adopts node zero by tag — klotho must **not** pre-set `providerID` (CAPA fails
 whose id is set but whose instance isn't found). A cost-safe template runs with no NAT and
 the control-plane LB disabled. Create + adopt + pivot are proven live; **delete is not yet
 hands-off** — the current run reached zero via `klotho delete --force` plus manual
-security-group / bucket cleanup. The external-API teardown finisher is the outstanding work.
+security-group / bucket cleanup.
+
+**Teardown finisher (built, unit-tested, not yet live-tested).** AWS implements
+`infrastructure.Cleaner` + `PayloadEnricher` (`provider/infrastructure/aws/cleanup.go`). It
+enumerates by both tags — klotho's `klotho.io/cluster=<name>` (set in the AWSCluster's and
+machine templates' `additionalTags` at create time) and CAPA's
+`sigs.k8s.io/cluster-api-provider-aws/cluster/<name>`; gate 2 requires `=owned` (`shared`,
+the BYO value, or no tag is kept) or klotho's own record of creating the resource (an
+Elastic IP from Prepare). The BYO denylist is the user's VPC / subnet / security-group IDs,
+read from `aws.*` config and the spec variables. Delete order: instances, load balancers
+(NLB/ALB/classic), target groups, NAT gateways, Elastic IPs, ENIs, security groups, subnets,
+route tables, internet gateway, VPC, CAPA-managed IAM instance profiles then roles, ignition
+S3 bucket. Hosting it (a Lambda, or an operator/CI run of `klotho cleanup`) is follow-up.
+**Live AWS verification is outstanding.**
 
 ### Hyper-V (CAPHV) — experimental, single Windows node
 See [cluster-api-provider-hyperv](https://github.com/klotho-k8s/cluster-api-provider-hyperv).
