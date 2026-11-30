@@ -295,24 +295,28 @@ func TestSharedNotOwnedEvenWithoutDenylist(t *testing.T) {
 	}
 }
 
-// An Elastic IP klotho allocated in Prepare carries only klotho's tag; klotho's
-// own record of creating it (the payload plan) confirms ownership.
-func TestPlannedEIPIsOwnedButUnplannedIsNot(t *testing.T) {
+// An Elastic IP klotho allocated in Prepare carries only klotho's tag (never
+// CAPA's =owned). Because klotho is the sole writer of that tag on an EIP, the
+// tag alone proves ownership: the EIP is reclaimed whether or not it is still
+// in the payload plan, so a lost or truncated state record does not leak it.
+func TestKlothoTaggedEIPIsReclaimedWithOrWithoutPlan(t *testing.T) {
 	klothoOnly := func(id string) found {
 		return found{Kind: ResourceKindEIP, ID: id, Name: "203.0.113.9", Tags: map[string]string{ClusterTagKey: Tag(testCluster)}}
 	}
-	f := newFakeCloud(klothoOnly("eipalloc-ours"), klothoOnly("eipalloc-other"))
+	f := newFakeCloud(klothoOnly("eipalloc-planned"), klothoOnly("eipalloc-unplanned"))
 	pl := testPayload()
-	pl.Plan = []cleanup.Resource{{Kind: ResourceKindEIP, ID: "eipalloc-ours"}}
+	// Only one is recorded in the plan; the other stands only on its klotho tag,
+	// as it would after a lost state record.
+	pl.Plan = []cleanup.Resource{{Kind: ResourceKindEIP, ID: "eipalloc-planned"}}
 	res, err := cleanupProvider(f).Cleanup(context.Background(), pl, cleanup.Options{})
 	if err != nil || !res.Clean() {
 		t.Fatalf("Cleanup: %v %+v", err, res)
 	}
-	if _, ok := f.res[key(ResourceKindEIP, "eipalloc-ours")]; ok {
-		t.Error("the EIP klotho allocated should be released")
+	if _, ok := f.res[key(ResourceKindEIP, "eipalloc-planned")]; ok {
+		t.Error("the planned EIP should be released")
 	}
-	if _, ok := f.res[key(ResourceKindEIP, "eipalloc-other")]; !ok {
-		t.Error("an EIP klotho did not record creating must be kept")
+	if _, ok := f.res[key(ResourceKindEIP, "eipalloc-unplanned")]; ok {
+		t.Error("a klotho-tagged EIP must be released even when absent from the plan (no record-dependent leak)")
 	}
 }
 
@@ -448,6 +452,12 @@ func TestCandidateMapsBothTags(t *testing.T) {
 	}
 	if c := candidateFor(found{Kind: ResourceKindVPC, ID: "vpc-5", Tags: map[string]string{ClusterTagKey: testCluster}}, testCluster, v, false); c.Owned || c.OwnedWhy == "" {
 		t.Errorf("klotho-tag-only = %+v", c)
+	}
+	// An EIP is the exception: klotho's tag alone proves ownership (klotho
+	// allocates and tags it directly, and nothing else writes that tag on an
+	// EIP), so it is owned without the plan — unlike the VPC just above.
+	if c := candidateFor(found{Kind: ResourceKindEIP, ID: "eipalloc-9", Tags: map[string]string{ClusterTagKey: testCluster}}, testCluster, v, false); !c.Owned {
+		t.Errorf("klotho-tagged EIP must be owned without the plan: %+v", c)
 	}
 }
 

@@ -39,7 +39,7 @@ inside)
 |---|---|---|---|---|---|---|---|
 | Proxmox | CAPMOX | by name | kube-vip / user-supplied | ✅ | ✅ | 🧹 LXC sidecar | Proxmox VE 9.x home lab |
 | Docker | CAPD | by name + label | — (local) | ✅ | ✅ | 🧹 cleanup container + `--watch` | podman (Windows/WSL) |
-| AWS | CAPA | by tag (no pre-set id) | $0 option (LB disabled) | ✅ | ✅ create / ⚠️ delete | ⚠️ reaches zero, not hands-off | AWS account |
+| AWS | CAPA | by tag (no pre-set id) | $0 option (LB disabled) | ✅ | 🟡 not run E2E (build + unit + offline bundle only) | ⚠️ finisher built + unit-tested, live verification outstanding | — |
 | Hyper-V | CAPHV | by name | node-zero IP | ✅ | ✅ create → pivot → clean delete | 🧹 `klotho cleanup` host-side finisher: VMs, VHDX, ISO; BYO switch/image denylisted (daemon untouched); finisher proven live | Windows 11, single node |
 | libvirt / KVM | CAPLV | by name | node-zero IP | ✅ | ✅ create → pivot → clean delete | 🧹 `klotho cleanup` host-side finisher: domains + volumes; BYO pool/image/network denylisted (no sidecar); finisher proven live | WSL2 nested KVM |
 | Linode | CAPL | by `providerID` | $0 option (NodeBalancer optional) | ✅ | 🟡 live run pending | 🚧 finisher TODO | — |
@@ -140,17 +140,22 @@ pre-existing or still-shared network is kept). For CAPD, gate 1 is the cluster l
 ### AWS (CAPA)
 Adopts node zero by tag — klotho must **not** pre-set `providerID` (CAPA fails a machine
 whose id is set but whose instance isn't found). A cost-safe template runs with no NAT and
-the control-plane LB disabled. Create + adopt + pivot are proven live; **delete is not yet
-hands-off** — the current run reached zero via `klotho delete --force` plus manual
-security-group / bucket cleanup.
+the control-plane LB disabled, so the only resources klotho itself creates are node zero and
+an Elastic IP (no VPC, NAT, load balancer or S3 ignition bucket — the VPC and subnet are
+bring-your-own). The template and offline bundle are validated; **the live create has not
+been run end-to-end yet** (see [`TESTING.md`](../provider/infrastructure/aws/TESTING.md) —
+two blockers first: CAPA #6017 with the LB disabled, and no CNI in the template, which keeps
+nodes `NotReady` until one is applied by hand).
 
 **Teardown finisher (built, unit-tested, not yet live-tested).** AWS implements
 `infrastructure.Cleaner` + `PayloadEnricher` (`provider/infrastructure/aws/cleanup.go`). It
 enumerates by both tags — klotho's `klotho.io/cluster=<name>` (set in the AWSCluster's and
 machine templates' `additionalTags` at create time) and CAPA's
 `sigs.k8s.io/cluster-api-provider-aws/cluster/<name>`; gate 2 requires `=owned` (`shared`,
-the BYO value, or no tag is kept) or klotho's own record of creating the resource (an
-Elastic IP from Prepare). The BYO denylist is the user's VPC / subnet / security-group IDs,
+the BYO value, or no tag is kept) or klotho's own record of creating the resource. An Elastic
+IP is the exception: Prepare allocates and tags it with klotho's tag directly (nothing else
+writes that tag on an EIP), so the tag alone confirms ownership and a lost state record does
+not leak it. The BYO denylist is the user's VPC / subnet / security-group IDs,
 read from `aws.*` config and the spec variables. Delete order: instances, load balancers
 (NLB/ALB/classic), target groups, NAT gateways, Elastic IPs, ENIs, security groups, subnets,
 route tables, internet gateway, VPC, CAPA-managed IAM instance profiles then roles, ignition
