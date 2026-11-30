@@ -128,8 +128,10 @@ type cleanupCloud interface {
 //     it rides onto everything CAPA creates);
 //  2. owned: the resource carries CAPA's
 //     sigs.k8s.io/cluster-api-provider-aws/cluster/<cluster>=owned tag
-//     ("shared", the BYO value, or no such tag is NOT owned), or klotho itself
-//     recorded creating it (an Elastic IP allocated in Prepare);
+//     ("shared", the BYO value, or no such tag is NOT owned); or klotho itself
+//     recorded creating it (the payload plan); or it is an Elastic IP carrying
+//     klotho's own tag, which Prepare writes directly and nothing else writes
+//     on an EIP, so the plan is not needed to confirm it;
 //  3. not in Payload.Denylist: the user-supplied VPC, subnet and security
 //     group IDs, which are never deleted whatever their tags say.
 //
@@ -333,6 +335,17 @@ func candidateFor(f found, clusterName, payloadClusterValue string, plannedByKlo
 		c.OwnedWhy = "tagged " + capaClusterTagKey(clusterName) + "=shared (bring-your-own), not owned by Cluster API"
 	}
 	if !c.Owned && plannedByKlotho {
+		c.Owned = true
+	}
+	// A klotho-allocated Elastic IP carries only klotho's tag, never CAPA's
+	// =owned: Prepare allocates and tags it directly (tagsFor), outside CAPA.
+	// klotho is the only thing that writes klotho.io/cluster onto an EIP, so the
+	// tag alone is sufficient ownership. Without this an EIP that passed gate 1
+	// but is absent from the plan — a lost or truncated state record — would be
+	// kept, leaking the one continuously-billed resource this provider creates.
+	// A bring-your-own EIP never reaches here: klotho does not tag it, so it
+	// fails gate 1; and a denylisted allocation ID is kept regardless.
+	if !c.Owned && f.Kind == ResourceKindEIP && c.Tags[cleanup.OwnerTagKey] == payloadClusterValue {
 		c.Owned = true
 	}
 	if !c.Owned && c.OwnedWhy == "" {
